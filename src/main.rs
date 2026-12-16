@@ -7,6 +7,7 @@ mod layout;
 mod net;
 mod paint;
 mod paths;
+mod prefs;
 mod reader;
 mod shelf;
 
@@ -15,6 +16,7 @@ use catroom::{Busy, CatRoom};
 use gfx::Gfx;
 use home::Home;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use prefs::Prefs;
 use ratatui::{DefaultTerminal, Frame};
 use reader::{Act, Reader};
 use shelf::{Shelf, Volume};
@@ -49,8 +51,9 @@ struct App {
     voice: Option<(String, Instant)>,
     size: (u16, u16),
     gfx: Gfx,
+    prefs: Prefs,
     /// What the pictures on screen were last drawn for.
-    shown: Option<(u32, usize, usize, bool, u16, u16)>,
+    shown: Option<(reader::Sig, u16, u16)>,
     /// Work going on in the background.
     jobs: usize,
     /// Books whose pictures were already sent for this sitting.
@@ -60,6 +63,8 @@ struct App {
 impl App {
     fn new(gfx: Gfx) -> App {
         let (tx, rx) = mpsc::channel();
+        let prefs = Prefs::load();
+        paint::set_night(prefs.night);
         App {
             room: Room::Home,
             shelf: Shelf::load(),
@@ -74,6 +79,7 @@ impl App {
             voice: None,
             size: (80, 24),
             gfx,
+            prefs,
             shown: None,
             jobs: 0,
             asked: Vec::new(),
@@ -125,7 +131,7 @@ impl App {
         let v = self.shelf.volumes.remove(idx);
         self.shelf.volumes.insert(0, v);
         self.home.sel = 0;
-        match Reader::open(&self.shelf.volumes[0], self.size.0, self.size.1, &self.gfx) {
+        match Reader::open(&self.shelf.volumes[0], self.size.0, self.size.1, &self.gfx, &self.prefs) {
             Ok(r) => {
                 self.reader = Some(r);
                 self.room = Room::Reader;
@@ -167,7 +173,8 @@ impl App {
                 let _ = std::fs::remove_file(paths::books().join(&old));
             }
             if self.reader.as_ref().is_some_and(|r| r.id == id) {
-                if let Ok(r) = Reader::open(&self.shelf.volumes[i], self.size.0, self.size.1, &self.gfx) {
+                if let Ok(mut r) = Reader::open(&self.shelf.volumes[i], self.size.0, self.size.1, &self.gfx, &self.prefs) {
+                    r.quiet();
                     self.reader = Some(r);
                     self.sync_place();
                 }
@@ -184,12 +191,11 @@ impl App {
         }
     }
 
-    fn picture_sig(&self) -> Option<(u32, usize, usize, bool, u16, u16)> {
+    fn picture_sig(&self) -> Option<(reader::Sig, u16, u16)> {
         if self.room != Room::Reader {
             return None;
         }
-        let (id, page, pages, reading) = self.reader.as_ref()?.sig();
-        Some((id, page, pages, reading, self.size.0, self.size.1))
+        Some((self.reader.as_ref()?.sig(), self.size.0, self.size.1))
     }
 
     fn enter_catalog(&mut self) {
@@ -297,7 +303,10 @@ impl App {
             Room::Home => self.door_key(k),
             Room::Catalog => self.cat_key(k, ctrl),
             Room::Reader => {
-                let act = self.reader.as_mut().map(|r| r.key(k)).unwrap_or(Act::Close);
+                let act = match self.reader.as_mut() {
+                    Some(r) => r.key(k, &mut self.prefs),
+                    None => Act::Close,
+                };
                 match act {
                     Act::None => {}
                     Act::Turned => self.sync_place(),
@@ -404,7 +413,7 @@ fn run(term: &mut DefaultTerminal, gfx: Gfx) -> io::Result<()> {
         let sz = term.size()?;
         app.size = (sz.width, sz.height);
         if let Some(r) = app.reader.as_mut() {
-            r.resize(sz.width, sz.height, &app.gfx);
+            r.resize(sz.width, sz.height, &app.gfx, &app.prefs);
         }
         let t = app.t0.elapsed().as_secs_f32();
         // Pictures sit on top of the text, so they are taken down before the
@@ -428,8 +437,16 @@ fn run(term: &mut DefaultTerminal, gfx: Gfx) -> io::Result<()> {
         let wait = match app.room {
             Room::Home => Some(Duration::from_millis(500)),
             Room::Catalog => Some(Duration::from_millis(120)),
-            Room::Reader if app.jobs > 0 => Some(Duration::from_millis(150)),
-            Room::Reader => None,
+            // The reader waits on a key and nothing else, except while the
+            // keys are still named on the page or pictures are on their way.
+            Room::Reader => {
+                let hint = app.reader.as_ref().and_then(|r| r.hint_left()).map(|d| d + Duration::from_millis(30));
+                let jobs = (app.jobs > 0).then_some(Duration::from_millis(150));
+                match (hint, jobs) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            }
         };
         let ready = match wait {
             Some(d) => event::poll(d)?,
@@ -458,7 +475,7 @@ fn run(term: &mut DefaultTerminal, gfx: Gfx) -> io::Result<()> {
 /// For looking at how a book falls into pages without opening the door.
 fn dump(args: &[String]) -> io::Result<()> {
     let Some(path) = args.first() else {
-        eprintln!("usage: leaf --dump FILE [measure] [lines] [first-page] [last-page]");
+        eprintln!("usage: leaf --dump FILE [measure] [lines] [first-page] [last-page] [--loose]");
         return Ok(());
     };
     let num = |i: usize, d: usize| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
@@ -466,7 +483,8 @@ fn dump(args: &[String]) -> io::Result<()> {
     let book = book::Book::open(file).map_err(io::Error::other)?;
     let base = file.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
     let aspect = args.iter().any(|a| a == "--images").then_some(0.5);
-    let laid = layout::lay_out(&book, num(1, 60), num(2, 30), &reader::fit_for(&base, aspect));
+    let loose = args.iter().any(|a| a == "--loose");
+    let laid = layout::lay_out(&book, num(1, 60), num(2, 30), loose, &reader::fit_for(&base, aspect));
     let (from, to) = (num(3, 1), num(4, usize::MAX));
     let marks = args.iter().any(|a| a == "--anchors");
     for (i, p) in laid.pages.iter().enumerate() {
@@ -514,6 +532,7 @@ fn main() -> io::Result<()> {
         }
         Some("--render-image") => {
             let n = |i: usize, d: u32| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
+            paint::set_night(args.iter().any(|a| a == "--night"));
             let src = std::path::Path::new(args.get(2).map(String::as_str).unwrap_or(""));
             let cell = (n(5, 8), n(6, 16));
             match Gfx::compose(src, n(3, 60) as usize, n(4, 22) as usize, cell) {

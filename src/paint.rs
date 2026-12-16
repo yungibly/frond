@@ -1,5 +1,6 @@
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Style};
+use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub type Rgb = (u8, u8, u8);
@@ -8,13 +9,57 @@ pub fn col(c: Rgb) -> Color {
     Color::Rgb(c.0, c.1, c.2)
 }
 
-// Paper and ink: the home screen and the reader share them.
-pub const PAPER: Rgb = (242, 223, 179);
-pub const BAND: Rgb = (229, 208, 160);
-pub const INK: Rgb = (46, 37, 28);
-pub const DIM: Rgb = (150, 128, 92);
-pub const FAINT: Rgb = (198, 178, 136);
-pub const RUBRIC: Rgb = (143, 45, 26);
+/// Paper and ink: the home screen and the reader share them.
+pub struct Palette {
+    pub paper: Rgb,
+    pub band: Rgb,
+    pub ink: Rgb,
+    pub dim: Rgb,
+    pub faint: Rgb,
+    pub rubric: Rgb,
+    /// What the black and the white of a picture are printed as.
+    pub shade: Rgb,
+    pub light: Rgb,
+}
+
+/// A soft paper for the day.
+const DAY: Palette = Palette {
+    paper: (234, 224, 205),
+    band: (221, 210, 188),
+    ink: (51, 43, 35),
+    dim: (140, 125, 102),
+    faint: (190, 178, 155),
+    rubric: (140, 50, 32),
+    shade: (51, 43, 35),
+    light: (234, 224, 205),
+};
+
+/// The same page with the lamp off. Pictures keep their own light and
+/// dark, only dimmer, so a photograph never turns into its negative.
+const NIGHT: Palette = Palette {
+    paper: (26, 23, 20),
+    band: (40, 36, 31),
+    ink: (200, 189, 168),
+    dim: (125, 115, 99),
+    faint: (72, 65, 56),
+    rubric: (196, 110, 84),
+    shade: (26, 23, 20),
+    light: (170, 160, 141),
+};
+
+static NIGHT_ON: AtomicBool = AtomicBool::new(false);
+
+pub fn set_night(on: bool) {
+    NIGHT_ON.store(on, Ordering::Relaxed);
+}
+
+pub fn night() -> bool {
+    NIGHT_ON.load(Ordering::Relaxed)
+}
+
+pub fn pal() -> &'static Palette {
+    if night() { &NIGHT } else { &DAY }
+}
 
 pub fn width(s: &str) -> usize {
     UnicodeWidthStr::width(s)

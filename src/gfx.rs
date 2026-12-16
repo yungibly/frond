@@ -1,14 +1,18 @@
-use crate::paint::{INK, PAPER};
+use crate::paint::{night, pal};
 use base64::Engine;
 use std::cell::RefCell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// A picture made ready for the screen: its file, the cells it fills, whether
+/// it was made for the night page, and what is sent to the terminal.
+type Kept = (PathBuf, usize, usize, bool, Vec<u8>);
+
 /// Pictures, for terminals that can show them (the kitty graphics protocol).
 /// Everywhere else leaf shows the caption and carries on.
 pub struct Gfx {
     pub ok: bool,
-    cache: RefCell<Vec<(PathBuf, usize, usize, Vec<u8>)>>,
+    cache: RefCell<Vec<Kept>>,
 }
 
 fn read_reply(wait_ms: i32) -> Vec<u8> {
@@ -94,7 +98,8 @@ impl Gfx {
 
     /// The picture as it will sit on the page: fitted to its box and printed
     /// in the page's own ink, so white is paper and black is the black of
-    /// the type, not a white card pasted on.
+    /// the type, not a white card pasted on. At night it is the same picture
+    /// by a dimmer light.
     pub fn compose(path: &Path, cols: usize, rows: usize, cell: (u32, u32)) -> Option<(u32, u32, Vec<u8>)> {
         let (cw, ch) = cell;
         let bw = (cols as u32 * cw).clamp(8, 3200);
@@ -108,19 +113,20 @@ impl Gfx {
         let nw = ((iw as f32 * scale).round() as u32).clamp(1, bw);
         let nh = ((ih as f32 * scale).round() as u32).clamp(1, bh);
         let small = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::CatmullRom);
-        let paper = [PAPER.0 as u32, PAPER.1 as u32, PAPER.2 as u32];
-        let ink = [INK.0 as u32, INK.1 as u32, INK.2 as u32];
+        let p = pal();
+        let light = [p.light.0 as i32, p.light.1 as i32, p.light.2 as i32];
+        let shade = [p.shade.0 as i32, p.shade.1 as i32, p.shade.2 as i32];
         let mut canvas = vec![0u8; (bw * bh * 3) as usize];
         for px in canvas.chunks_exact_mut(3) {
-            px.copy_from_slice(&[PAPER.0, PAPER.1, PAPER.2]);
+            px.copy_from_slice(&[p.paper.0, p.paper.1, p.paper.2]);
         }
         let (ox, oy) = ((bw - nw) / 2, (bh - nh) / 2);
         for (x, y, px) in small.enumerate_pixels() {
-            let a = px[3] as u32;
+            let a = px[3] as i32;
             let at = (((y + oy) * bw + x + ox) * 3) as usize;
             for k in 0..3 {
-                let v = (px[k] as u32 * a + 255 * (255 - a)) / 255;
-                canvas[at + k] = (ink[k] + (paper[k] - ink[k]) * v / 255) as u8;
+                let v = (px[k] as i32 * a + 255 * (255 - a)) / 255;
+                canvas[at + k] = (shade[k] + (light[k] - shade[k]) * v / 255) as u8;
             }
         }
         Some((bw, bh, canvas))
@@ -156,8 +162,8 @@ impl Gfx {
             .cache
             .borrow()
             .iter()
-            .find(|e| e.0 == path && e.1 == cols && e.2 == rows)
-            .map(|e| e.3.clone());
+            .find(|e| e.0 == path && e.1 == cols && e.2 == rows && e.3 == night())
+            .map(|e| e.4.clone());
         let data = match hit {
             Some(d) => d,
             None => {
@@ -166,7 +172,7 @@ impl Gfx {
                 if cache.len() >= 8 {
                     cache.remove(0);
                 }
-                cache.push((path.to_path_buf(), cols, rows, d.clone()));
+                cache.push((path.to_path_buf(), cols, rows, night(), d.clone()));
                 d
             }
         };

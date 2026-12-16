@@ -257,7 +257,7 @@ struct Comp {
     figure: Option<(String, usize, usize)>,
 }
 
-fn compose(b: &Block, bi: u32, prev: Option<&Block>, measure: usize, text_h: usize, fit: Fit) -> Comp {
+fn compose(b: &Block, bi: u32, prev: Option<&Block>, measure: usize, text_h: usize, loose: bool, fit: Fit) -> Comp {
     let mut lines: Vec<Line> = Vec::new();
     let mut c = Comp {
         lines: Vec::new(),
@@ -306,14 +306,16 @@ fn compose(b: &Block, bi: u32, prev: Option<&Block>, measure: usize, text_h: usi
         }
         Kind::Para { indent } => {
             let after_para = prev.is_some_and(|p| matches!(p.kind, Kind::Para { .. }) && p.inset == b.inset);
-            let ind = if indent && after_para { 3 } else { 0 };
+            // Paragraphs are told apart by an indent, as in a book, or by a
+            // clear line between them, never both.
+            let ind = if indent && after_para && !loose { 3 } else { 0 };
             let spans = b.lines.first().map(|l| l.as_slice()).unwrap_or(&[]);
             let frags = fragments(spans, m.saturating_sub(ind).max(4));
             for (i, segs) in wrap(&frags, m - ind.min(m - 1), m).into_iter().enumerate() {
                 let x = inset + if i == 0 { ind } else { 0 };
                 lines.push(Line { segs, x, role: Role::Body, block: bi, idx: i as u32 });
             }
-            c.before = usize::from(!after_para);
+            c.before = usize::from(loose || !after_para);
             c.after = 0;
         }
         Kind::Lines => {
@@ -472,9 +474,9 @@ impl Pager {
     }
 }
 
-/// Turns a book into pages of a fixed shape. The same shape always gives
-/// the same pages, so a page number means something.
-pub fn lay_out(book: &Book, measure: usize, text_h: usize, fit: Fit) -> Laid {
+/// Turns a book into pages of one shape. The same shape always gives the
+/// same pages.
+pub fn lay_out(book: &Book, measure: usize, text_h: usize, loose: bool, fit: Fit) -> Laid {
     let text_h = text_h.max(3);
     let mut toc: Vec<TocEntry> = Vec::new();
     let mut p = Pager {
@@ -492,7 +494,7 @@ pub fn lay_out(book: &Book, measure: usize, text_h: usize, fit: Fit) -> Laid {
 
     let mut prev: Option<&Block> = None;
     for (bi, b) in book.blocks.iter().enumerate() {
-        let c = compose(b, bi as u32, prev, measure, text_h, fit);
+        let c = compose(b, bi as u32, prev, measure, text_h, loose, fit);
         // The text reads on as though the picture were not in the way.
         if b.kind != Kind::Figure {
             prev = Some(b);
