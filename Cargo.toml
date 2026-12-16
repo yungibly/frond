@@ -1,0 +1,26 @@
+[package]
+name = "leaf"
+version = "0.1.0"
+edition = "2024"
+description = "A terminal reader for old books."
+
+[dependencies]
+base64 = "0.23.1"
+csv = "1.4.0"
+dirs = "7.0.0"
+flate2 = "1.1.11"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif"] }
+libc = "0.2.191"
+ratatui = "0.30.2"
+scraper = "0.29.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+textwrap = { version = "0.16.4", default-features = false, features = ["smawk", "unicode-width"] }
+unicode-width = "0.2.3"
+ureq = "3.6.0"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
