@@ -29,6 +29,10 @@ pub fn prefs() -> PathBuf {
     home().join("prefs.json")
 }
 
+pub fn visits() -> PathBuf {
+    home().join("visits")
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("part");
     std::fs::write(&tmp, bytes)?;

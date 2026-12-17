@@ -1,9 +1,13 @@
 use crate::catalog::Catalog;
 use crate::paint::*;
+use crate::pet;
 use crate::shelf::Shelf;
 use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 const BG: Rgb = (12, 8, 0);
 const AMBER: Rgb = (255, 176, 0);
@@ -22,6 +26,10 @@ pub struct CatRoom {
     pub sel: usize,
     pub busy: Option<Busy>,
     pub note: Option<String>,
+    /// When a key was last pressed here.
+    pub glanced: Option<Instant>,
+    /// What was drawn where, for the mouse.
+    spots: RefCell<Vec<Spot>>,
 }
 
 fn commas(n: usize) -> String {
@@ -38,7 +46,20 @@ fn commas(n: usize) -> String {
 
 impl CatRoom {
     pub fn new() -> CatRoom {
-        CatRoom { query: String::new(), results: Vec::new(), sel: 0, busy: None, note: None }
+        CatRoom {
+            query: String::new(),
+            results: Vec::new(),
+            sel: 0,
+            busy: None,
+            note: None,
+            glanced: None,
+            spots: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// What the mouse is over.
+    pub fn touch(&self, col: i32, row: i32) -> Option<Touch> {
+        touch(&self.spots.borrow(), col, row)
     }
 
     pub fn research(&mut self, cat: Option<&Catalog>) {
@@ -60,6 +81,8 @@ impl CatRoom {
     pub fn draw(&self, buf: &mut Buffer, area: Rect, cat: Option<&Catalog>, shelf: &Shelf, t: f32) {
         let (w, h) = (area.width as i32, area.height as i32);
         fill(buf, 0, 0, w, h, BG);
+        let mut spots = self.spots.borrow_mut();
+        spots.clear();
         if w < 20 || h < 10 {
             return;
         }
@@ -75,11 +98,25 @@ impl CatRoom {
         let rule = "─".repeat(cw as usize);
 
         put(buf, tx, y0, "Catalog", amber.add_modifier(Modifier::BOLD));
+        let mut edge = right;
         if let Some(c) = cat {
             let s = format!("{} books", commas(c.cards.len()));
-            put(buf, right - width(&s) as i32, y0, &s, dim);
+            edge = right - width(&s) as i32;
+            put(buf, edge, y0, &s, dim);
         }
         put(buf, x0, y0 + 1, &rule, faint);
+        // The cat has followed you in, and looks over the rule. It
+        // watches what you type, and the wire while something is on its
+        // way. When nothing turns up its ears go back.
+        if cw >= 56 {
+            let typing = self.glanced.is_some_and(|at| at.elapsed() < Duration::from_millis(900));
+            let side = match self.busy {
+                Some(_) => [-1, 0, 1, 0][(t * 3.0) as usize % 4],
+                None => -i32::from(typing),
+            };
+            let lost = self.busy.is_none() && cat.is_some() && self.results.is_empty() && !self.query.trim().is_empty();
+            pet::head(buf, edge - 16, (y0 - 1) * 2, t, side, lost, (DIM, BG));
+        }
 
         let x = put(buf, tx, y0 + 3, "Find: ", dim);
         let x = put(buf, x, y0 + 3, &self.query, amber);
@@ -126,6 +163,7 @@ impl CatRoom {
                 if on_shelf {
                     put(buf, right - width(tag) as i32, y + 1, tag, faint);
                 }
+                spots.push(Spot { x: x0, y, w: cw, h: 2, what: Touch::Row(ri) });
             }
         }
 
@@ -152,15 +190,20 @@ impl CatRoom {
         put(buf, tx, h - 5, &truncate(&status, inner), if loud { amber } else { dim });
 
         put(buf, x0, h - 3, &rule, faint);
-        let keys: &[(&str, &str)] = if cat.is_none() {
-            &[("esc", "back")]
+        let keys: &[(&str, &str, Option<KeyCode>)] = if cat.is_none() {
+            &[("esc", "back", Some(KeyCode::Esc))]
         } else {
-            &[("enter", "open"), ("↑↓", "browse"), ("esc", "back")]
+            &[("enter", "open", Some(KeyCode::Enter)), ("↑↓", "browse", None), ("esc", "back", Some(KeyCode::Esc))]
         };
         let mut x = tx;
-        for (k, d) in keys {
+        for (k, d, key) in keys {
+            let from = x;
             x = put(buf, x, h - 2, k, amber);
-            x = put(buf, x + 1, h - 2, d, dim) + 4;
+            x = put(buf, x + 1, h - 2, d, dim);
+            if let Some(key) = key {
+                spots.push(Spot { x: from, y: h - 2, w: x - from, h: 1, what: Touch::Key(*key) });
+            }
+            x += 4;
         }
     }
 }

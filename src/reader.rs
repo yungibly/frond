@@ -3,6 +3,7 @@ use crate::gfx::Gfx;
 use crate::layout::{Laid, Role, lay_out};
 use crate::paint::*;
 use crate::paths;
+use crate::pet;
 use crate::prefs::Prefs;
 use crate::shelf::Volume;
 use ratatui::buffer::Buffer;
@@ -265,6 +266,7 @@ impl Reader {
         self.hint_until = None;
     }
 
+
     /// The book has pictures, and they are not here.
     pub fn missing_pictures(&self) -> bool {
         self.book
@@ -487,8 +489,17 @@ impl Reader {
                 x = put(buf, x, y, t, Self::style(line.role, *st));
             }
         }
+        let p = pal();
+        // Under the last words of the book, where a printer would set a
+        // tailpiece, the shop cat is asleep.
+        if n + 1 == self.laid.pages.len() && n > 0 {
+            let used = page.lines.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+            if g.text_h >= used + 8 && g.measure as i32 >= pet::W {
+                let x = x0 + (g.measure as i32 - pet::W) / 2;
+                pet::asleep(buf, x, g.ty + used as i32 + 3, p.faint, p.paper, p.paper);
+            }
+        }
         if let Some(y) = g.folio_y {
-            let p = pal();
             let folio = Style::new().fg(col(p.dim)).bg(col(p.paper));
             put_centered(buf, x0, g.measure as i32, y, &format!("{}", n + 1), folio);
         }

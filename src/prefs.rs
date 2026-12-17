@@ -13,6 +13,15 @@ pub struct Prefs {
     pub single: bool,
 }
 
+/// Counts this sitting, and says how many there have been.
+pub fn visit() -> u64 {
+    let path = paths::visits();
+    let before = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
+    let now = before.saturating_add(1);
+    let _ = paths::write_atomic(&path, now.to_string().as_bytes());
+    now
+}
+
 impl Prefs {
     pub fn load() -> Prefs {
         std::fs::read(paths::prefs())

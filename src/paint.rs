@@ -1,4 +1,5 @@
 use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Color, Style};
 use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -17,6 +18,15 @@ pub struct Palette {
     pub dim: Rgb,
     pub faint: Rgb,
     pub rubric: Rgb,
+    /// A title not yet read into, and one that has been.
+    pub link: Rgb,
+    pub seen: Rgb,
+    /// The two sides of a rule cut into the page.
+    pub groove: Rgb,
+    pub gleam: Rgb,
+    /// The counter: its window, and the figures in it.
+    pub well: Rgb,
+    pub glow: Rgb,
     /// What the black and the white of a picture are printed as.
     pub shade: Rgb,
     pub light: Rgb,
@@ -30,6 +40,12 @@ const DAY: Palette = Palette {
     dim: (140, 125, 102),
     faint: (190, 178, 155),
     rubric: (140, 50, 32),
+    link: (38, 66, 146),
+    seen: (104, 54, 122),
+    groove: (192, 180, 157),
+    gleam: (248, 242, 230),
+    well: (51, 43, 35),
+    glow: (234, 224, 205),
     shade: (51, 43, 35),
     light: (234, 224, 205),
 };
@@ -43,6 +59,12 @@ const NIGHT: Palette = Palette {
     dim: (125, 115, 99),
     faint: (72, 65, 56),
     rubric: (196, 110, 84),
+    link: (134, 160, 212),
+    seen: (172, 138, 190),
+    groove: (9, 8, 7),
+    gleam: (54, 49, 43),
+    well: (12, 10, 9),
+    glow: (150, 140, 121),
     shade: (26, 23, 20),
     light: (170, 160, 141),
 };
@@ -85,6 +107,61 @@ pub fn put(buf: &mut Buffer, x: i32, y: i32, s: &str, style: Style) -> i32 {
     }
     buf.set_stringn(x as u16, y as u16, s, (a.right() as i32 - x) as usize, style);
     end
+}
+
+/// A small picture made of dots, two rows of them to a row of type. Each
+/// character of the drawing is one dot, and `ink` says what it is printed
+/// in. Where it says nothing, whatever was there shows through. `py` counts
+/// rows of dots from the top of the screen, so a picture can sit half a
+/// row of type up or down.
+pub fn dots(buf: &mut Buffer, x: i32, py: i32, art: &[&str], bg: Rgb, ink: impl Fn(u8) -> Option<Rgb>) {
+    let low = py.rem_euclid(2) as usize;
+    for r in 0..(art.len() + low).div_ceil(2) {
+        let top = (2 * r).checked_sub(low).and_then(|i| art.get(i)).map_or(&[][..], |s| s.as_bytes());
+        let bottom = art.get(2 * r + 1 - low).map_or(&[][..], |s| s.as_bytes());
+        for i in 0..top.len().max(bottom.len()) {
+            let a = top.get(i).and_then(|&c| ink(c));
+            let b = bottom.get(i).and_then(|&c| ink(c));
+            let (ch, fg, under) = match (a, b) {
+                (None, None) => continue,
+                (Some(a), None) => ("▀", a, bg),
+                (None, Some(b)) => ("▄", b, bg),
+                (Some(a), Some(b)) if a == b => ("█", a, a),
+                (Some(a), Some(b)) => ("▀", a, b),
+            };
+            put(buf, x + i as i32, py.div_euclid(2) + r as i32, ch, Style::new().fg(col(fg)).bg(col(under)));
+        }
+    }
+}
+
+/// What a place on the screen stands for, when the mouse finds it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Touch {
+    Row(usize),
+    Cat,
+    Key(KeyCode),
+}
+
+pub struct Spot {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub what: Touch,
+}
+
+/// What lies under the mouse. Whatever was drawn last is on top.
+pub fn touch(spots: &[Spot], col: i32, row: i32) -> Option<Touch> {
+    spots.iter().rev().find(|s| col >= s.x && col < s.x + s.w && row >= s.y && row < s.y + s.h).map(|s| s.what)
+}
+
+/// A rule cut into the page: a dark line with a light one under it. It
+/// lies on the boundary between row y and the row below.
+pub fn rule(buf: &mut Buffer, x: i32, y: i32, w: i32) {
+    let p = pal();
+    let n = w.max(0) as usize;
+    put(buf, x, y, &"▁".repeat(n), Style::new().fg(col(p.groove)).bg(col(p.paper)));
+    put(buf, x, y + 1, &"▔".repeat(n), Style::new().fg(col(p.gleam)).bg(col(p.paper)));
 }
 
 pub fn put_centered(buf: &mut Buffer, x0: i32, w: i32, y: i32, s: &str, style: Style) {

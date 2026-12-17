@@ -15,6 +15,27 @@ pub struct Gfx {
     cache: RefCell<Vec<Kept>>,
 }
 
+/// What goes to the terminal to hand it a picture: the bytes pressed
+/// small and sent in pieces, as the protocol asks.
+fn parcel(head: &str, raw: &[u8]) -> Option<Vec<u8>> {
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    z.write_all(raw).ok()?;
+    let packed = base64::engine::general_purpose::STANDARD.encode(z.finish().ok()?);
+    let mut out = Vec::with_capacity(packed.len() + packed.len() / 64 + 128);
+    let chunks: Vec<&[u8]> = packed.as_bytes().chunks(4096).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let more = u8::from(i + 1 < chunks.len());
+        if i == 0 {
+            let _ = write!(out, "\x1b_G{head},m={more};");
+        } else {
+            let _ = write!(out, "\x1b_Gm={more};");
+        }
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\x1b\\");
+    }
+    Some(out)
+}
+
 fn read_reply(wait_ms: i32) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 256];
@@ -134,23 +155,8 @@ impl Gfx {
 
     fn prepare(&self, path: &Path, cols: usize, rows: usize, quiet: bool) -> Option<Vec<u8>> {
         let (bw, bh, canvas) = Gfx::compose(path, cols, rows, self.cell())?;
-        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        z.write_all(&canvas).ok()?;
-        let packed = base64::engine::general_purpose::STANDARD.encode(z.finish().ok()?);
-        let mut out = Vec::with_capacity(packed.len() + packed.len() / 64 + 128);
-        let chunks: Vec<&[u8]> = packed.as_bytes().chunks(4096).collect();
-        for (i, chunk) in chunks.iter().enumerate() {
-            let more = u8::from(i + 1 < chunks.len());
-            if i == 0 {
-                let q = if quiet { ",q=2" } else { ",i=7" };
-                let _ = write!(out, "\x1b_Ga=T,f=24,o=z,s={bw},v={bh},c={cols},r={rows},C=1{q},m={more};");
-            } else {
-                let _ = write!(out, "\x1b_Gm={more};");
-            }
-            out.extend_from_slice(chunk);
-            out.extend_from_slice(b"\x1b\\");
-        }
-        Some(out)
+        let q = if quiet { ",q=2" } else { ",i=7" };
+        parcel(&format!("a=T,f=24,o=z,s={bw},v={bh},c={cols},r={rows},C=1{q}"), &canvas)
     }
 
     /// Draws a picture with its top-left corner at the given cell.
@@ -178,6 +184,43 @@ impl Gfx {
         };
         let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
         let _ = out.write_all(&data);
+    }
+
+    /// Hands the terminal a picture to keep under a number, without
+    /// showing it yet. A page that scrolls shows its pictures again and
+    /// again, a little higher or lower each time, and they are too much
+    /// to send each time.
+    pub fn send(&self, out: &mut impl Write, id: u32, img: &image::RgbaImage) {
+        let (w, h) = img.dimensions();
+        if let (true, Some(data)) = (self.ok, parcel(&format!("a=t,f=32,o=z,i={id},s={w},v={h},q=2"), img.as_raw())) {
+            let _ = out.write_all(&data);
+        }
+    }
+
+    /// Shows a picture the terminal is keeping, or a part of it, over a
+    /// box of cells. One marked as over lies on top of the others.
+    pub fn place(&self, out: &mut impl Write, id: u32, at: (u16, u16), cells: (u16, u16), part: (u32, u32, u32, u32), over: bool) {
+        if self.ok {
+            let (x, y, w, h) = part;
+            let z = u8::from(over);
+            let _ = write!(out, "\x1b[{};{}H", at.1 + 1, at.0 + 1);
+            let _ = write!(out, "\x1b_Ga=p,i={id},x={x},y={y},w={w},h={h},c={},r={},z={z},C=1,q=2\x1b\\", cells.0, cells.1);
+        }
+    }
+
+    /// Takes every picture off the screen. The terminal goes on keeping
+    /// the ones it was handed.
+    pub fn lift(&self, out: &mut impl Write) {
+        if self.ok {
+            let _ = out.write_all(b"\x1b_Ga=d,d=a,q=2\x1b\\");
+        }
+    }
+
+    /// Tells the terminal it need not keep a picture any longer.
+    pub fn forget(&self, out: &mut impl Write, id: u32) {
+        if self.ok {
+            let _ = write!(out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\");
+        }
     }
 
     /// For checking a terminal by hand: sends one picture and reports what
