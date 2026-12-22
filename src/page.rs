@@ -140,6 +140,9 @@ pub struct Pic {
     pub src: Option<String>,
     pub alt: String,
     stated: (Option<usize>, Option<usize>),
+    /// The page asks for all of it to be in the window at once, with so
+    /// many rows left over for other things.
+    pub clear: Option<usize>,
     /// Its true size in dots, and a small copy to draw from.
     pub real: Option<(u32, u32, RgbaImage)>,
     pub tried: bool,
@@ -148,17 +151,34 @@ pub struct Pic {
     fits: Vec<(usize, usize, Vec<Option<Rgb>>)>,
 }
 
+/// The largest a picture can be hung in so many columns and rows with its
+/// shape kept, given the shape of the cells. Rows are the coarser measure
+/// of the two, so they are settled first and the columns made to suit. A
+/// row more is worth having if it takes no more than a fiftieth off the
+/// width.
+pub fn hang(dots: (usize, usize), room: (usize, usize), shape: f32) -> (usize, usize) {
+    let across = dots.0.max(1) as f32 / dots.1.max(1) as f32 / shape;
+    let rows = ((room.0 as f32 / across * 1.02) as usize).clamp(1, room.1.max(1));
+    ((rows as f32 * across).round().clamp(1.0, room.0.max(1) as f32) as usize, rows)
+}
+
 impl Pic {
-    /// The columns and rows it takes, once enough is known to say.
-    fn size(&self, sharp: Option<f32>) -> Option<(usize, usize)> {
+    /// Its width and height in dots, as the page states them or as they
+    /// turn out to be.
+    fn dots(&self) -> Option<(usize, usize)> {
         let real = self.real.as_ref().map(|(w, h, _)| (*w as usize, *h as usize));
-        let (w, h) = match (self.stated, real) {
+        Some(match (self.stated, real) {
             ((Some(w), Some(h)), _) => (w, h),
             ((Some(w), None), Some((rw, rh))) => (w, rh * w / rw.max(1)),
             ((None, Some(h)), Some((rw, rh))) => (rw * h / rh.max(1), h),
             ((None, None), Some(real)) => real,
             _ => return None,
-        };
+        })
+    }
+
+    /// The columns and rows it takes, once enough is known to say.
+    fn size(&self, sharp: Option<f32>) -> Option<(usize, usize)> {
+        let (w, h) = self.dots()?;
         // Shown as itself, a picture is as many rows tall as the shape
         // of the terminal's own cells makes it.
         let wide = w.div_ceil(PX_W);
@@ -171,14 +191,14 @@ impl Pic {
         Some((wide.clamp(1, 400), tall.clamp(1, TALLEST)))
     }
 
-    /// Makes the picture ready at a size: two dots to a row, one to a
+    /// Makes the picture ready at a size: two dots to a row and two to a
     /// column, each the colour of the patch of picture behind it.
     fn fit(&mut self, w: usize, h: usize) {
         let Some((_, _, small)) = &self.real else { return };
         if self.fits.iter().any(|f| (f.0, f.1) == (w, h)) {
             return;
         }
-        let made = image::imageops::resize(small, w as u32, (h * 2) as u32, image::imageops::FilterType::Triangle);
+        let made = image::imageops::resize(small, (w * 2) as u32, (h * 2) as u32, image::imageops::FilterType::Triangle);
         let dots = made.pixels().map(|p| (p.0[3] >= 96).then_some((p.0[0], p.0[1], p.0[2]))).collect();
         if self.fits.len() >= 4 {
             self.fits.remove(0);
@@ -260,6 +280,8 @@ pub struct Doc {
     pub url: String,
     base: String,
     pub title: String,
+    /// Who made the thing a page is about, on the pages leaf sets itself.
+    pub by: Option<String>,
     /// The page as text, for keeping.
     pub source: String,
     /// The page chose colours of its own, and is shown in them.
@@ -278,6 +300,12 @@ pub struct Doc {
     pub refresh: Option<String>,
     /// Which showing of a page this is, so that pictures find their way.
     pub serial: u64,
+    /// How many rows of the page the window shows. Until told, the window
+    /// is taken for an ordinary one.
+    pub view: usize,
+    /// The page asks to stand in the middle of the window, top to bottom,
+    /// when there is room to spare.
+    midway: bool,
 }
 
 fn key(el: &ElementRef) -> usize {
@@ -328,11 +356,21 @@ fn named(s: &str) -> Option<Rgb> {
     NAMES.split(' ').filter_map(|pair| pair.split_once(':')).find(|(n, _)| *n == s).and_then(|(_, h)| hex(h))
 }
 
+/// The inks a page may ask for that are leaf's own, and change with the
+/// lamp. One that asks for no others stays on leaf's paper.
+fn ours(s: &str) -> Option<Rgb> {
+    match s {
+        "rubric" => Some(pal().rubric),
+        "dim" => Some(pal().dim),
+        _ => None,
+    }
+}
+
 /// A colour as a page's own marks give it: by name, or in sixes, with
 /// the sign in front or without.
 fn colour(s: &str) -> Option<Rgb> {
     let s = s.trim().to_ascii_lowercase();
-    named(&s).or_else(|| hex(s.strip_prefix('#').unwrap_or(&s)))
+    ours(&s).or_else(|| named(&s)).or_else(|| hex(s.strip_prefix('#').unwrap_or(&s)))
 }
 
 /// A colour out of a line of style, which may say other things besides.
@@ -355,6 +393,14 @@ fn decls(s: &str) -> Vec<(String, String)> {
         .filter_map(|d| d.split_once(':'))
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()))
         .collect()
+}
+
+/// How many rows a picture leaves clear when its style says it may be as
+/// tall as the window less so many lines: calc(100vh - 8em).
+fn cleared(style: &str) -> Option<usize> {
+    let (_, tall) = decls(style).into_iter().find(|(k, _)| k == "max-height")?;
+    let less = tall.strip_prefix("calc(100vh")?.trim().strip_prefix('-')?;
+    less.trim().trim_end_matches(')').trim_end_matches("em").parse().ok()
 }
 
 /// The rules of a style sheet: whom each is for, and what it says.
@@ -428,8 +474,8 @@ impl Doc {
         let mut title = String::new();
         let mut base = url.to_string();
         let (mut paper, mut ink, mut link, mut seen) = (None, None, None, None);
-        let (mut own, mut wall) = (false, false);
-        let mut refresh = None;
+        let (mut own, mut wall, mut midway) = (false, false, false);
+        let (mut refresh, mut by) = (None, None);
         let mut pics: Vec<Pic> = Vec::new();
         let mut pic_at = HashMap::new();
         for el in html.root_element().descendants().filter_map(ElementRef::wrap) {
@@ -454,6 +500,7 @@ impl Doc {
                                 paper = css_colour(&val).or(paper);
                                 wall |= val.contains("url(");
                             }
+                            "align-content" => midway = val == "center",
                             _ => {}
                         }
                     }
@@ -466,6 +513,7 @@ impl Doc {
                         refresh = web::join(&base, to).filter(|to| web::apart(to).0 != web::apart(url).0 && web::allowed(url, to));
                     }
                 }
+                "meta" if v.attr("name") == Some("by") => by = v.attr("content").map(web::tidy).filter(|s| !s.is_empty()),
                 "style" => {
                     let css = el.text().collect::<String>();
                     for (whom, says) in rules(&css) {
@@ -496,6 +544,7 @@ impl Doc {
                         src,
                         alt: web::tidy(v.attr("alt").or(v.attr("title")).unwrap_or("")),
                         stated: (px("width"), px("height")),
+                        clear: v.attr("style").and_then(cleared),
                         real: None,
                         fits: Vec::new(),
                     });
@@ -506,13 +555,13 @@ impl Doc {
                 let s = s.to_ascii_lowercase();
                 s.contains("color") || s.contains("background")
             };
-            own |= v.attr("bgcolor").is_some() || v.attr("color").is_some() || v.attr("style").is_some_and(styled);
+            own |= v.attr("bgcolor").is_some() || v.attr("color").is_some_and(|c| ours(c).is_none()) || v.attr("style").is_some_and(styled);
         }
         own |= paper.is_some() || ink.is_some() || link.is_some() || wall;
         if title.is_empty() {
             title = web::site_of(url);
         }
-        Doc { html, url: url.to_string(), base, title, source, own, wall, paper, ink, link, seen, pics, pic_at, sharp: None, refresh, serial: 0 }
+        Doc { html, url: url.to_string(), base, title, by, source, own, wall, paper, ink, link, seen, pics, pic_at, sharp: None, refresh, serial: 0, view: 22, midway }
     }
 
     /// A page that chose its colours is shown in them, with the web's own
@@ -573,12 +622,15 @@ impl Doc {
 
     /// Sets the page for a window so many columns wide.
     pub fn lay_out(&mut self, width: usize) -> Laid {
-        let Doc { html, pics, pic_at, base, sharp, .. } = self;
-        let mut cx = Cx { base, pics, pic_at, sharp: *sharp, links: Vec::new(), link_at: HashMap::new(), memo: HashMap::new() };
+        let Doc { html, pics, pic_at, base, sharp, view, midway, .. } = self;
+        let mut cx = Cx { base, pics, pic_at, sharp: *sharp, view: *view, links: Vec::new(), link_at: HashMap::new(), memo: HashMap::new() };
         let mut f = Flow::new(false);
         let env = Env { left: 0, width: width.max(8), align: Align::Left, pre: false, look: Look::default(), depth: 0, nest: 0 };
         element(&mut cx, &mut f, html.root_element(), env);
         f.flush(&env);
+        if *midway {
+            f.stand(*view);
+        }
         Laid { rows: f.rows, links: cx.links, anchors: f.anchors, lively: f.lively, width }
     }
 }
@@ -617,6 +669,7 @@ struct Cx<'d> {
     pics: &'d mut Vec<Pic>,
     pic_at: &'d HashMap<usize, usize>,
     sharp: Option<f32>,
+    view: usize,
     links: Vec<Link>,
     link_at: HashMap<usize, u16>,
     /// How narrow at a pinch, how narrow, and how wide each cell of a
@@ -633,6 +686,7 @@ impl Cx<'_> {
         let to = web::join(self.base, href);
         let ix = self.links.len().min(60_000) as u16;
         let shown = match &to {
+            Some(to) if to.starts_with("leaf:poem?") => "Opens the whole poem".to_string(),
             Some(to) if to.starts_with("leaf:") => "Opens the book at these words".to_string(),
             Some(to) => to.clone(),
             None => shown,
@@ -722,6 +776,18 @@ impl Flow {
         self.rows.len()
     }
 
+    /// Puts what was set in the middle of the window. What is taller than
+    /// the window has a little room left at its head and foot instead.
+    fn stand(&mut self, view: usize) {
+        let spare = view.checked_sub(self.rows.len());
+        let above = spare.map_or(2, |s| s / 2);
+        self.rows.splice(0..0, (0..above).map(|_| Row::default()));
+        self.anchors.iter_mut().for_each(|a| a.1 += above);
+        if spare.is_none() {
+            self.rows.extend((0..above).map(|_| Row::default()));
+        }
+    }
+
     fn last_link(&self) -> Option<u16> {
         match self.line.last() {
             Some(Item::Word(_, _, look)) => look.link,
@@ -755,6 +821,16 @@ impl Flow {
             return;
         }
         let w = if self.measuring && self.tight { w.min(16) } else { w };
+        // A word may change its look halfway, as whale-fishing does when
+        // only the whale is bold. It still goes to the next line whole.
+        let begun = self.line.iter().rposition(|i| !matches!(i, Item::Word(t, _, _) if t != " ")).map_or(0, |i| i + 1);
+        let half: usize = self.line[begun..].iter().map(|i| if let Item::Word(_, w, _) = i { *w } else { 0 }).sum();
+        if !self.spaced && begun > 0 && half > 0 && self.used + w > env.width && half + w <= env.width {
+            let start = self.line.split_off(begun);
+            self.flush(env);
+            self.line = start;
+            self.used = half;
+        }
         self.room(w, env.look, env);
         if w > env.width && !self.measuring {
             // Too long for any line: broken where the line ends.
@@ -1004,7 +1080,11 @@ fn element(cx: &mut Cx, f: &mut Flow, el: ElementRef, env: Env) {
             let ix = cx.pic_at.get(&key(&el)).copied();
             let alt = ix.map(|i| cx.pics[i].alt.clone()).unwrap_or_else(|| web::tidy(v.attr("alt").unwrap_or("")));
             let sharp = cx.sharp;
-            match ix.and_then(|i| Some((i, cx.pics[i].size(sharp)?))) {
+            let size = |p: &Pic| match p.clear {
+                Some(rows) => Some(hang(p.dots()?, (env.width, cx.view.saturating_sub(rows).max(4)), sharp.unwrap_or(0.5))),
+                None => p.size(sharp),
+            };
+            match ix.and_then(|i| Some((i, size(&cx.pics[i])?))) {
                 // Made of blocks, a small picture that is a link is no
                 // more than a smudge. It is most likely a button with a
                 // word on it, and the word says more.
@@ -1472,6 +1552,50 @@ fn table(cx: &mut Cx, f: &mut Flow, el: ElementRef, env: Env) {
             for row in out {
                 f.push_row(row);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hangs_a_picture_as_large_as_it_will_go() {
+        assert_eq!(hang((800, 800), (78, 20), 0.5), (40, 20));
+        assert_eq!(hang((1600, 400), (80, 20), 0.5), (80, 10));
+        assert_eq!(hang((400, 800), (3, 1), 0.5), (1, 1));
+    }
+
+    #[test]
+    fn stands_in_the_middle_of_whatever_window_there_is() {
+        let page = "<body style=\"align-content:center\"><a name=\"x\"></a>one<br>two</body>";
+        let mut doc = Doc::parse("http://example.org/", page.into());
+        for (view, above) in [(12, 5), (22, 10), (1, 2)] {
+            doc.view = view;
+            let laid = doc.lay_out(40);
+            assert_eq!(laid.text()[above], "one");
+            assert_eq!(laid.anchors[0].1, above);
+        }
+    }
+
+    #[test]
+    fn a_picture_keeps_clear_of_what_it_is_asked_to() {
+        let page = "<img src=\"a.jpg\" width=\"800\" height=\"800\" style=\"max-height: calc(100vh - 6em)\">";
+        let mut doc = Doc::parse("http://example.org/", page.into());
+        for view in [16, 30] {
+            doc.view = view;
+            assert_eq!(doc.lay_out(98).rows.len(), view - 6);
+        }
+    }
+
+    #[test]
+    fn a_word_that_changes_its_look_is_not_broken() {
+        let page = "<html><body>they were accustomed to the <b>whale</b>-fishing, and <i>said</i> so</body></html>";
+        for width in 20..60 {
+            let text = Doc::parse("leaf:x", page.to_string()).lay_out(width).text().join("\n");
+            assert!(text.contains("whale-fishing,"), "{width}: {text}");
+            assert!(text.lines().all(|l| l.chars().count() <= width), "{width}: {text}");
         }
     }
 }

@@ -3,6 +3,7 @@ mod catalog;
 mod catroom;
 mod days;
 mod dice;
+mod finds;
 mod gfx;
 mod home;
 mod layout;
@@ -59,8 +60,9 @@ enum Done {
     Leaf(u64, Errand, Result<String, String>),
     /// What a book on the shelf has to say at the first screen.
     Words(u32, String),
-    /// A page from the web, and which asking it answers.
-    Page(u64, Result<net::Fetched, String>),
+    /// A page, which asking it answers, and what suit it is of if it was
+    /// left to chance.
+    Page(u64, Option<finds::Suit>, Result<net::Fetched, String>),
     /// One of the pictures on a page: which showing of the page, and
     /// which of its pictures.
     Pic(u64, usize, Option<(u32, u32, image::RgbaImage)>),
@@ -154,6 +156,8 @@ struct App {
     /// How many bytes have come of the book being sent for, and which
     /// answer that is part of.
     coming: (u64, Arc<AtomicU64>),
+    /// What chance dealt last, so that it deals something else next.
+    dealt: Option<finds::Suit>,
     /// Which showing of a page is on screen, so that pictures on their
     /// way can tell whether they are still wanted.
     showing: Arc<AtomicU64>,
@@ -203,6 +207,7 @@ impl App {
             seeks: 0,
             waiting: None,
             coming: Default::default(),
+            dealt: None,
             showing: Arc::new(AtomicU64::new(0)),
             owed: 0,
             sent: Vec::new(),
@@ -274,8 +279,8 @@ impl App {
         }
     }
 
-    /// Sends for a page: the one at an address or, with none given, one
-    /// from behind the door.
+    /// Sends for a page: the one at an address or, with none given,
+    /// whatever chance deals.
     fn send_for(&mut self, to: Option<String>, hops: u8) {
         self.seeks += 1;
         let token = self.seeks;
@@ -284,6 +289,7 @@ impl App {
         match self.web.as_mut().filter(|_| self.room == Room::Web) {
             Some(w) => {
                 w.opening = Some(match &to {
+                    Some(u) if u.starts_with("leaf:") => "Finding all of it…".into(),
                     Some(u) => format!("Opening {}…", web::apart(u).0),
                     None => "Looking for something…".into(),
                 })
@@ -293,19 +299,23 @@ impl App {
                 self.voice = None;
             }
         }
-        let tx = self.tx.clone();
+        let (tx, last, size, shape) = (self.tx.clone(), self.dealt, self.size, self.gfx.aspect());
         std::thread::spawn(move || {
-            let found = match to {
-                Some(u) => web::open(&u),
-                None => web::stumble(),
+            let (suit, found) = match to {
+                Some(u) => (None, finds::read_whole(&u).unwrap_or_else(|| web::open(&u))),
+                None => match finds::surprise(last, size, shape) {
+                    Ok((suit, found)) => (Some(suit), Ok(found)),
+                    Err(e) => (None, Err(e)),
+                },
             };
-            let _ = tx.send(Done::Page(token, found));
+            let _ = tx.send(Done::Page(token, suit, found));
         });
     }
 
-    fn got_page(&mut self, token: u64, found: Result<net::Fetched, String>) {
+    fn got_page(&mut self, token: u64, suit: Option<finds::Suit>, found: Result<net::Fetched, String>) {
         let Some((_, mark, hops)) = self.waiting.take_if(|w| w.0 == token) else { return };
         self.arrived();
+        self.dealt = suit.or(self.dealt);
         let wandering = self.room == Room::Web;
         match found.map(|f| page::Doc::read(&f.url, &f.bytes)) {
             Ok(Some(doc)) => match doc.refresh.clone().filter(|_| hops < 3) {
@@ -503,6 +513,16 @@ impl App {
     /// Puts the page on screen on the shelf, as it is now.
     fn keep(&mut self) {
         let Some(w) = self.web.as_mut() else { return };
+        // Of a day out of somebody's life, it is the words that are kept.
+        if let Some(leaf) = finds::day_on(&w.doc.url) {
+            if self.home.kept.iter().any(|k| k.words == leaf.words) {
+                return w.say("You have kept that one already.");
+            }
+            let on = days::Date::today().stamp();
+            let line = lines::Kept { words: leaf.words.into(), book: leaf.book, block: None, title: leaf.who.into(), author: String::new(), on };
+            self.home.kept = lines::change(|all| all.insert(0, line));
+            return w.say("Kept. The cat will remember it.");
+        }
         if w.doc.url.starts_with("leaf:lines") || w.doc.url.starts_with("leaf:word/") {
             return w.say("This page is made fresh each time. Follow a link, and keep where it leads.");
         }
@@ -516,7 +536,7 @@ impl App {
             return w.say("Couldn't keep it.");
         }
         let (title, from) = (w.doc.title.clone(), w.doc.url.clone());
-        let (author, words) = (web::site_of(&from), w.words());
+        let (author, words) = (w.doc.by.clone().unwrap_or_else(|| web::site_of(&from)), w.words());
         self.shelf.volumes.insert(0, Volume { id, title, author, file, block: 0, line: w.top as u32, at: None, page: 0, pages: 0, from, words });
         self.shelf.save();
         self.home.choose(0);
@@ -550,7 +570,7 @@ impl App {
         }
         let (tx, volumes) = (self.tx.clone(), self.shelf.volumes.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(Done::Page(token, thread::follow(&word, &volumes, &here)));
+            let _ = tx.send(Done::Page(token, None, thread::follow(&word, &volumes, &here)));
         });
     }
 
@@ -575,8 +595,11 @@ impl App {
     }
 
     fn answer(&mut self, ask: Ask) {
+        // One thing is sent for at a time. Esc calls it off.
+        let busy = self.web.as_ref().is_some_and(|w| w.opening.is_some());
         match ask {
             Ask::Nothing => {}
+            Ask::Open(_) | Ask::Another if busy => {}
             Ask::Close => self.close_web(),
             Ask::Open(to) => match thread::at(&to) {
                 Some(errand) => self.go(errand),
@@ -943,7 +966,7 @@ impl App {
                     self.shelf.save();
                 }
             }
-            Done::Page(token, found) => self.got_page(token, found),
+            Done::Page(token, suit, found) => self.got_page(token, suit, found),
             Done::Pic(serial, ix, art) => {
                 if let Some(w) = self.web.as_mut().filter(|w| w.doc.serial == serial) {
                     w.got_pic(ix, art);
@@ -1582,6 +1605,23 @@ mod tests {
         app.on_done(Done::Book(9, Ok("9.html".into())));
         press(&mut app, "y");
         assert_eq!(app.shelf.volumes.iter().map(|v| v.id).collect::<Vec<_>>(), [9, 1, 3]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn asking_twice_sends_for_one_thing() {
+        let (mut app, dir) = house("twice", &[1]);
+        let page = |url: &str| page::Doc::read(url, b"<html><body><a href=\"leaf:1?in%20chapter%203\">On</a></body></html>").unwrap();
+        app.show(page("leaf:day/1"), None);
+        app.web.as_mut().unwrap().opening = Some("Looking for something…".into());
+        (app.seeks, app.waiting) = (5, Some((5, None, 0)));
+        app.answer(Ask::Another);
+        app.answer(Ask::Open("http://example.org/".into()));
+        assert_eq!((app.seeks, app.waiting.is_some()), (5, true));
+        app.answer(Ask::Stop);
+        assert!(app.waiting.is_none());
+        app.answer(Ask::Open("leaf:1?in%20chapter%203".into()));
+        assert!(app.room == Room::Reader);
         let _ = std::fs::remove_dir_all(dir);
     }
 

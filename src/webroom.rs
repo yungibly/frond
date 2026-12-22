@@ -15,6 +15,13 @@ const WIDEST: i32 = 100;
 /// How long the keys stay named along the bottom.
 const HINT: Duration = Duration::from_secs(7);
 const NOTE: Duration = Duration::from_secs(4);
+/// How long a picture may take before anything is said about it.
+const SLOW: Duration = Duration::from_millis(1200);
+
+/// The columns and rows of page that a window of some size shows.
+pub fn page_in(w: u16, h: u16) -> (usize, usize) {
+    (((w as i32).min(WIDEST) - 2).max(10) as usize, (h as i32 - 2).max(1) as usize)
+}
 
 /// A picture to be shown as itself, or the part of one that is in the
 /// window: which, the cells it covers, how many of its rows are cut off
@@ -64,6 +71,8 @@ pub struct WebRoom {
     pub opening: Option<String>,
     hinted: Instant,
     seen: HashSet<String>,
+    /// When the page on show was put up.
+    since: Instant,
     /// A place on the page to go to once it is set.
     jump: Option<String>,
     size: (i32, i32),
@@ -77,6 +86,35 @@ fn under(buf: &Buffer, x: i32, y: i32, or: Rgb) -> Rgb {
         Some(Color::Rgb(r, g, b)) => (r, g, b),
         _ => or,
     }
+}
+
+/// Four dots of a picture as one letter: the block that parts them best
+/// into two colours, what it is printed in, and what it stands on. Where
+/// there is no dot, whatever was there is left to show.
+fn quarters(dots: [Option<Rgb>; 4]) -> Option<(&'static str, Rgb, Option<Rgb>)> {
+    const BLOCKS: [&str; 16] = [" ", "▘", "▝", "▀", "▖", "▌", "▞", "▛", "▗", "▚", "▐", "▜", "▄", "▙", "▟", "█"];
+    let part = |c: Rgb, k: usize| [c.0, c.1, c.2][k] as i32;
+    // The colour between those a pattern picks out, and how far off it
+    // they are.
+    let blend = |picks: usize| {
+        let some = || dots.iter().enumerate().filter_map(move |(i, d)| d.filter(|_| picks >> i & 1 == 1));
+        let n = some().count().max(1) as i32;
+        let [r, g, b] = [0, 1, 2].map(|k| some().map(|c| part(c, k)).sum::<i32>() / n);
+        let off: i32 = some().map(|c| (part(c, 0) - r).pow(2) + (part(c, 1) - g).pow(2) + (part(c, 2) - b).pow(2)).sum();
+        ((r as u8, g as u8, b as u8), off)
+    };
+    let there = (0..4).filter(|&i| dots[i].is_some()).map(|i| 1 << i).sum::<usize>();
+    if there < 15 {
+        return (there > 0).then(|| (BLOCKS[there], blend(there).0, None));
+    }
+    let picks = (1..8).min_by_key(|&p| blend(p).1 + blend(15 - p).1)?;
+    Some((BLOCKS[picks], blend(picks).0, Some(blend(15 - picks).0)))
+}
+
+/// A colour a very little nearer to another.
+fn nearer(a: Rgb, b: Rgb) -> Rgb {
+    let m = |x: u8, y: u8| ((x as u32 * 24 + y as u32) / 25) as u8;
+    (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
 }
 
 fn styled(look: Look, fg: Rgb) -> Style {
@@ -111,6 +149,7 @@ impl WebRoom {
             opening: None,
             hinted: Instant::now(),
             seen,
+            since: Instant::now(),
             jump: mark,
             size: (80, 24),
         }
@@ -129,6 +168,7 @@ impl WebRoom {
         }
         self.seen.insert(web::apart(&self.doc.url).0.to_string());
         (self.top, self.focus, self.laid, self.note, self.jump) = (0, None, None, None, mark);
+        self.since = Instant::now();
     }
 
     /// Goes back to the page before, if there was one.
@@ -168,8 +208,9 @@ impl WebRoom {
     /// Sets the page for the window, if it is not set for it already.
     pub fn settle(&mut self, w: u16, h: u16) {
         self.size = (w as i32, h as i32);
-        let cols = ((w as i32).min(WIDEST) - 2).max(10) as usize;
-        if self.laid.as_ref().is_none_or(|l| l.width != cols) {
+        let (cols, view) = page_in(w, h);
+        if self.laid.as_ref().is_none_or(|l| l.width != cols) || self.doc.view != view {
+            self.doc.view = view;
             let laid = self.doc.lay_out(cols);
             let mut met = HashSet::new();
             self.stops.clear();
@@ -224,7 +265,7 @@ impl WebRoom {
 
     /// How many rows of the page the window shows.
     fn view(&self) -> usize {
-        (self.size.1 - 2).max(1) as usize
+        page_in(self.size.0 as u16, self.size.1 as u16).1
     }
 
     /// The furthest down the page can be moved.
@@ -303,14 +344,20 @@ impl WebRoom {
             KeyCode::Tab | KeyCode::Right => self.step(true),
             KeyCode::BackTab => self.step(false),
             KeyCode::Enter => {
-                if let Some(ix) = self.focus {
+                // With only one way on, there is no need to point at it.
+                let only = || self.stops.first().filter(|s| self.stops.iter().all(|o| o.2 == s.2)).map(|s| s.2);
+                if let Some(ix) = self.focus.or_else(only) {
                     return self.follow(ix);
                 }
             }
             KeyCode::Backspace | KeyCode::Left => return Ask::Back,
             KeyCode::Char('r') => return Ask::Another,
             KeyCode::Char('k') => return Ask::Keep,
-            KeyCode::Char('d') => return Ask::Lamp,
+            KeyCode::Char('d') => {
+                // The page may be set in inks that change with the lamp.
+                self.laid = None;
+                return Ask::Lamp;
+            }
             KeyCode::Char('?') => self.hinted = Instant::now(),
             _ => {}
         }
@@ -349,6 +396,14 @@ impl WebRoom {
             }
             let Some(art) = pic.fitted(tile.size.0, tile.size.1) else {
                 // It never came: the words that stand for it.
+                // One that is to have the wall to itself has its place
+                // kept until it comes, and a word there if it is slow.
+                if pic.clear.is_some() {
+                    fill(buf, x, y, tile.w as i32, 1, nearer(tones.bg, tones.ink));
+                    if !pic.gone && tile.row == tile.size.1 / 2 && self.since.elapsed() > SLOW {
+                        put_centered(buf, x, tile.w as i32, y, &truncate("Bringing it out…", tile.w), Style::new().fg(col(tones.dim)));
+                    }
+                }
                 if tile.row == 0 && pic.gone {
                     put(buf, x, y, &truncate(&pic.alt, tile.w), Style::new().fg(col(legible(tones.dim, under(buf, x, y, tones.bg)))));
                 }
@@ -358,24 +413,19 @@ impl WebRoom {
             // it is pointed at.
             let held = tile.link.is_some() && tile.link == lit;
             for i in 0..tile.w {
-                let dot = |r: usize| art.get(r * tile.size.0 + i).copied().flatten().map(|c| if held { mix(c, tones.link, 2) } else { c });
-                let (a, b) = (dot(2 * tile.row), dot(2 * tile.row + 1));
+                let dot = |down: usize, over: usize| {
+                    let at = (2 * tile.row + down) * 2 * tile.size.0 + 2 * i + over;
+                    art.get(at).copied().flatten().map(|c| if held { mix(c, tones.link, 2) } else { c })
+                };
                 let xi = x + i as i32;
+                let Some((block, fg, bg)) = quarters([dot(0, 0), dot(0, 1), dot(1, 0), dot(1, 1)]) else { continue };
                 if xi < 0 || y < 0 {
                     continue;
                 }
                 let Some(cell) = buf.cell_mut((xi as u16, y as u16)) else { continue };
-                match (a, b) {
-                    (None, None) => continue,
-                    (Some(a), None) => {
-                        cell.set_symbol("▀").set_fg(col(a));
-                    }
-                    (None, Some(b)) => {
-                        cell.set_symbol("▄").set_fg(col(b));
-                    }
-                    (Some(a), Some(b)) => {
-                        cell.set_symbol("▀").set_fg(col(a)).set_bg(col(b));
-                    }
+                cell.set_symbol(block).set_fg(col(fg));
+                if let Some(bg) = bg {
+                    cell.set_bg(col(bg));
                 }
             }
         }
@@ -444,7 +494,11 @@ impl WebRoom {
         // A page leaf made has no address worth saying, so its keys stay.
         let ours = self.doc.url.starts_with("leaf:");
         if let Some(what) = &self.opening {
-            put(buf, 2, h - 1, &truncate(what, room), ink);
+            let x = put(buf, 2, h - 1, &truncate(what, room), ink);
+            if x + 18 <= right {
+                let x = put(buf, x + 3, h - 1, "esc", ink);
+                put(buf, x + 1, h - 1, "never mind", dim);
+            }
         } else if let Some((said, _)) = self.note.as_ref().filter(|(_, at)| at.elapsed() < NOTE) {
             put(buf, 2, h - 1, &truncate(said, room), ink);
         } else if let Some(link) = lit.and_then(|ix| laid.links.get(ix as usize)) {
@@ -455,9 +509,14 @@ impl WebRoom {
             if self.behind.is_empty() {
                 keys.retain(|k| k.0 != "bksp");
             }
-            if ours {
+            if ours && !self.doc.url.starts_with("leaf:day/") {
                 keys.retain(|k| k.0 != "k");
                 keys.iter_mut().filter(|k| k.0 == "r").for_each(|k| k.1 = "somewhere else");
+            }
+            // A page that is all on show with one way on has no use for
+            // the keys that move about on it.
+            if self.most() == 0 {
+                keys.retain(|k| k.0 != "space");
             }
             // The way out is the last to be left off.
             let long = |keys: &[(&str, &str)]| keys.iter().map(|(k, d)| (width(k) + width(d)) as i32 + 4).sum::<i32>() - 3;
@@ -471,5 +530,19 @@ impl WebRoom {
         } else {
             put(buf, 2, h - 1, &truncate(&self.doc.url, room), dim);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_four_dots_into_two_colours() {
+        let (dark, pale) = (Some((10, 10, 10)), Some((200, 200, 200)));
+        assert_eq!(quarters([dark, pale, pale, pale]), Some(("▘", (10, 10, 10), Some((200, 200, 200)))));
+        assert_eq!(quarters([dark, dark, pale, pale]), Some(("▀", (10, 10, 10), Some((200, 200, 200)))));
+        assert_eq!(quarters([None, pale, None, pale]), Some(("▐", (200, 200, 200), None)));
+        assert_eq!(quarters([None; 4]), None);
     }
 }

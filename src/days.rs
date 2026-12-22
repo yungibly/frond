@@ -66,10 +66,15 @@ impl Leaf {
     /// Whose words they are and when they were written, to stand over the
     /// page they are on.
     pub fn signed(&self) -> String {
+        format!("{}. {}.", self.who, self.dated())
+    }
+
+    /// The day, and the year if it was one that really was.
+    pub fn dated(&self) -> String {
         let date = Date { year: self.year as i32, month: self.month, day: self.day };
         match self.sort {
-            Sort::Novel => format!("{}. {}.", self.who, date.name()),
-            _ => format!("{}. {} {}.", self.who, date.name(), self.year),
+            Sort::Novel => date.name(),
+            _ => format!("{} {}", date.name(), self.year),
         }
     }
 }
