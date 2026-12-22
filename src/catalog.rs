@@ -1,6 +1,7 @@
 use crate::{net, paths};
 use std::fmt::Write as _;
 use std::io::Read;
+use std::sync::atomic::AtomicU64;
 
 const FEED: &str = "https://www.gutenberg.org/cache/epub/feeds/pg_catalog.csv.gz";
 
@@ -291,13 +292,16 @@ pub fn fetch_archive(id: u32) -> Result<String, String> {
 }
 
 /// The book itself, from Project Gutenberg's own mirror, which is where
-/// they ask programs to go.
-pub fn fetch_book(id: u32) -> Result<String, String> {
+/// they ask programs to go. It can be slow, so `so_far` tells how much of
+/// the book has come.
+pub fn fetch_book(id: u32, so_far: &AtomicU64) -> Result<String, String> {
     let base = format!("https://gutenberg.pglaf.org/cache/epub/{id}/pg{id}");
     let limit = 80 << 20;
-    let (bytes, name) = match net::get(&format!("{base}-images.html"), limit) {
+    let (bytes, name) = match net::get_telling(&format!("{base}-images.html"), limit, so_far) {
         Ok(b) => (b, format!("{id}.html")),
-        Err(first) => match net::get(&format!("{base}.txt"), limit) {
+        // Only a book that has no such page is worth asking for again.
+        Err(why) if !why.contains("404") => return Err(why),
+        Err(first) => match net::get_telling(&format!("{base}.txt"), limit, so_far) {
             Ok(b) => (b, format!("{id}.txt")),
             Err(_) => return Err(first),
         },

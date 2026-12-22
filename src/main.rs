@@ -1,10 +1,12 @@
 mod book;
 mod catalog;
 mod catroom;
+mod days;
 mod dice;
 mod gfx;
 mod home;
 mod layout;
+mod lines;
 mod net;
 mod page;
 mod paint;
@@ -14,13 +16,14 @@ mod prefs;
 mod reader;
 mod shelf;
 mod sky;
+mod thread;
 mod web;
 mod webroom;
 
 use catalog::Catalog;
 use catroom::{Busy, CatRoom};
 use gfx::Gfx;
-use home::Home;
+use home::{Home, Row};
 use paint::Touch;
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
@@ -31,6 +34,7 @@ use prefs::Prefs;
 use ratatui::{DefaultTerminal, Frame};
 use reader::{Act, Reader};
 use shelf::{Shelf, Volume};
+use thread::Errand;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -50,6 +54,11 @@ enum Done {
     Catalog(Result<(), String>),
     Book(u32, Result<String, String>),
     Pictures(u32, Result<String, String>),
+    /// A book sent for to be opened at certain words, and which asking it
+    /// answers.
+    Leaf(u64, Errand, Result<String, String>),
+    /// What a book on the shelf has to say at the first screen.
+    Words(u32, String),
     /// A page from the web, and which asking it answers.
     Page(u64, Result<net::Fetched, String>),
     /// One of the pictures on a page: which showing of the page, and
@@ -68,9 +77,54 @@ fn discard(v: &Volume) {
     }
 }
 
+/// A volume for a book that has just come, named as its own file names it
+/// when the catalog is not to hand.
+fn volume(id: u32, file: String, catalog: Option<&Catalog>) -> Volume {
+    let known = catalog.and_then(|c| c.cards.iter().find(|k| k.id == id)).map(|k| (k.title.clone(), k.authors.clone()));
+    let (title, author) = known
+        .or_else(|| book::card(&std::fs::read_to_string(paths::books().join(&file)).ok()?))
+        .unwrap_or_else(|| (format!("No. {id}"), String::new()));
+    let (title, author) = (web::tidy(&title), catalog::pretty_author(&author));
+    let (from, words) = Default::default();
+    Volume { id, title, author, file, block: 0, line: 0, at: None, page: 0, pages: 0, from, words }
+}
+
+/// The words at the place where a volume was left, or the ones it begins
+/// with, read from its file.
+fn words_of(v: &Volume) -> String {
+    let path = paths::books().join(&v.file);
+    if v.is_page() {
+        let doc = std::fs::read(&path).ok().and_then(|b| page::Doc::read(&v.from, &b));
+        return doc.map_or(String::new(), |mut d| d.lay_out(78).gist(v.line as usize));
+    }
+    let Ok(book) = book::Book::open(&path) else { return String::new() };
+    if v.page == 0 {
+        return book.opening();
+    }
+    let from = book.blocks.iter().skip(v.block as usize);
+    from.map(|b| b.text()).find(|t| t.chars().count() >= 40).map_or(String::new(), |t| book::short(&t))
+}
+
+/// A place to come back to: a book lying open, or a page being read.
+enum Behind {
+    Book(Reader),
+    Page(Box<WebRoom>),
+}
+
+/// How many places are kept to come back to.
+const TRAIL: usize = 12;
+/// Someone who came to a book to see a few words has settled down to read
+/// it after turning this many pages.
+const SETTLED: usize = 5;
+
 struct App {
     room: Room,
+    /// Where the reader has come through to get here, for walking back.
+    trail: Vec<Behind>,
     shelf: Shelf,
+    /// Books that were only looked into. One goes on the shelf when a page
+    /// of it is turned, and the rest are let go when leaf closes.
+    guests: Vec<Volume>,
     home: Home,
     cat: CatRoom,
     catalog: Option<Catalog>,
@@ -97,6 +151,9 @@ struct App {
     /// The page being waited for: which asking, the place on it to go
     /// to, and how many times it has sent its visitor on already.
     waiting: Option<(u64, Option<String>, u8)>,
+    /// How many bytes have come of the book being sent for, and which
+    /// answer that is part of.
+    coming: (u64, Arc<AtomicU64>),
     /// Which showing of a page is on screen, so that pictures on their
     /// way can tell whether they are still wanted.
     showing: Arc<AtomicU64>,
@@ -115,10 +172,19 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let prefs = Prefs::load();
         paint::set_night(prefs.night);
-        App {
+        let shelf = Shelf::load();
+        let mut home = Home::new(prefs::visit());
+        // The first time in a day, the door opens on what was written on
+        // it. After that it opens on the book you were reading.
+        if !prefs::new_day(&home.date().stamp()) && !shelf.volumes.is_empty() {
+            home.choose(0);
+        }
+        let mut app = App {
             room: Room::Home,
-            shelf: Shelf::load(),
-            home: Home::new(prefs::visit()),
+            trail: Vec::new(),
+            shelf,
+            guests: Vec::new(),
+            home,
             cat: CatRoom::new(),
             catalog: None,
             reader: None,
@@ -136,20 +202,54 @@ impl App {
             web: None,
             seeks: 0,
             waiting: None,
+            coming: Default::default(),
             showing: Arc::new(AtomicU64::new(0)),
             owed: 0,
             sent: Vec::new(),
             sent_for: None,
             hung: Vec::new(),
+        };
+        app.read_ahead();
+        app
+    }
+
+    /// Finds out what the books that have not yet said anything would
+    /// say, off to one side.
+    fn read_ahead(&mut self) {
+        let mute: Vec<Volume> = self.shelf.volumes.iter().filter(|v| v.words.is_empty()).cloned().collect();
+        if mute.is_empty() {
+            return;
         }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            for v in mute {
+                if tx.send(Done::Words(v.id, words_of(&v))).is_err() {
+                    break;
+                }
+            }
+        });
     }
 
     fn say(&mut self, s: &str) {
         self.voice = Some((s.to_string(), Instant::now()));
     }
 
+    /// How much has come of the book somebody is waiting for.
+    fn so_far(&self) -> Option<String> {
+        let bytes = self.coming.1.load(Ordering::Relaxed);
+        let ours = self.waiting.as_ref().is_some_and(|w| w.0 == self.coming.0);
+        (ours && bytes > 0).then(|| match bytes / 1000 {
+            kb @ ..1000 => format!("{} KB", kb.max(1)),
+            kb => format!("{}.{} MB", kb / 1000, kb % 1000 / 100),
+        })
+    }
+
     fn draw(&mut self, f: &mut Frame, t: f32) {
         let area = f.area();
+        self.home.come = self.so_far();
+        if let (Some(come), Some(w)) = (self.so_far(), self.web.as_mut()) {
+            w.opening = Some(format!("Finding the page. {come}"));
+        }
         let buf = f.buffer_mut();
         match self.room {
             Room::Home => {
@@ -189,7 +289,7 @@ impl App {
                 })
             }
             None => {
-                self.home.seeking = true;
+                self.home.seeking = Some("Looking for something");
                 self.voice = None;
             }
         }
@@ -205,10 +305,7 @@ impl App {
 
     fn got_page(&mut self, token: u64, found: Result<net::Fetched, String>) {
         let Some((_, mark, hops)) = self.waiting.take_if(|w| w.0 == token) else { return };
-        self.home.seeking = false;
-        if let Some(w) = self.web.as_mut() {
-            w.opening = None;
-        }
+        self.arrived();
         let wandering = self.room == Room::Web;
         match found.map(|f| page::Doc::read(&f.url, &f.bytes)) {
             Ok(Some(doc)) => match doc.refresh.clone().filter(|_| hops < 3) {
@@ -217,25 +314,92 @@ impl App {
                 None => self.show(doc, mark),
             },
             Ok(None) => self.tell("That one isn't a page."),
+            // Following a word says for itself what came of it.
+            Err(why) if self.room == Room::Reader => self.tell(&why),
             Err(_) if wandering => self.tell("Couldn't open that page."),
             Err(_) => self.tell("Nothing turned up. Check your connection."),
         }
     }
 
+    /// Nothing is being waited for any more, wherever it was said.
+    fn arrived(&mut self) {
+        self.home.seeking = None;
+        if let Some(w) = self.web.as_mut() {
+            w.opening = None;
+        }
+        if let Some(r) = self.reader.as_mut() {
+            r.asking = None;
+        }
+    }
+
     /// Says something where it will be seen: in the room with the page,
-    /// or at the door.
+    /// in the book, or at the door.
     fn tell(&mut self, s: &str) {
-        match self.web.as_mut().filter(|_| self.room == Room::Web) {
-            Some(w) => w.say(s),
-            None => self.say(s),
+        match (&self.room, self.web.as_mut(), self.reader.as_mut()) {
+            (Room::Web, Some(w), _) => w.say(s),
+            (Room::Reader, _, Some(r)) => r.say(s),
+            _ => self.say(s),
+        }
+    }
+
+    /// Leaves the book or the page here open, to be come back to. From
+    /// the door or the catalog there is nothing to come back to.
+    fn step_out(&mut self) {
+        // Whatever was on its way to the page here is not wanted now.
+        self.waiting = None;
+        self.owed = 0;
+        self.arrived();
+        self.showing.fetch_add(1, Ordering::Relaxed);
+        match self.room {
+            Room::Reader => {
+                self.sync_place();
+                self.trail.extend(self.reader.take().map(Behind::Book));
+            }
+            Room::Web => {
+                self.sync_web();
+                self.trail.extend(self.web.take().map(|w| Behind::Page(Box::new(w))));
+            }
+            Room::Home | Room::Catalog => self.trail.clear(),
+        }
+        if self.trail.len() > TRAIL {
+            self.trail.remove(0);
+        }
+    }
+
+    /// Goes back to whatever was left open last, or to the door.
+    fn step_back(&mut self) {
+        self.waiting = None;
+        self.owed = 0;
+        self.arrived();
+        self.showing.fetch_add(1, Ordering::Relaxed);
+        match self.trail.pop() {
+            Some(Behind::Book(r)) => {
+                self.reader = Some(r);
+                self.room = Room::Reader;
+            }
+            Some(Behind::Page(mut w)) => {
+                w.doc.ask_again();
+                w.doc.serial = self.showing.fetch_add(1, Ordering::Relaxed) + 1;
+                self.web = Some(*w);
+                self.room = Room::Web;
+                self.fetch_pics();
+            }
+            None => {
+                self.room = Room::Home;
+                self.home.arrive();
+            }
         }
     }
 
     /// Puts a page up, and sends for its pictures.
     fn show(&mut self, mut doc: page::Doc, mark: Option<String>) {
+        let within = self.room == Room::Web;
+        if !within {
+            self.step_out();
+        }
         doc.serial = self.showing.fetch_add(1, Ordering::Relaxed) + 1;
         doc.sharp = self.gfx.aspect();
-        match self.web.as_mut().filter(|_| self.room == Room::Web) {
+        match self.web.as_mut().filter(|_| within) {
             Some(w) => w.show(doc, mark),
             None => {
                 self.web = Some(WebRoom::new(doc, mark));
@@ -339,6 +503,9 @@ impl App {
     /// Puts the page on screen on the shelf, as it is now.
     fn keep(&mut self) {
         let Some(w) = self.web.as_mut() else { return };
+        if w.doc.url.starts_with("leaf:lines") || w.doc.url.starts_with("leaf:word/") {
+            return w.say("This page is made fresh each time. Follow a link, and keep where it leads.");
+        }
         let id = shelf::number(&w.doc.url);
         if self.shelf.find(id).is_some() {
             return w.say("Already on the shelf.");
@@ -349,10 +516,10 @@ impl App {
             return w.say("Couldn't keep it.");
         }
         let (title, from) = (w.doc.title.clone(), w.doc.url.clone());
-        let author = web::site_of(&from);
-        self.shelf.volumes.insert(0, Volume { id, title, author, file, block: 0, line: w.top as u32, page: 0, pages: 0, from });
+        let (author, words) = (web::site_of(&from), w.words());
+        self.shelf.volumes.insert(0, Volume { id, title, author, file, block: 0, line: w.top as u32, at: None, page: 0, pages: 0, from, words });
         self.shelf.save();
-        self.home.sel = 0;
+        self.home.choose(0);
         w.say("Kept.");
     }
 
@@ -361,6 +528,7 @@ impl App {
         let Some(w) = &self.web else { return };
         if let Some(i) = self.shelf.find(shelf::number(&w.doc.url)) {
             self.shelf.volumes[i].line = w.top as u32;
+            self.shelf.volumes[i].words = w.words();
             self.shelf.save();
         }
     }
@@ -368,11 +536,36 @@ impl App {
     fn close_web(&mut self) {
         self.sync_web();
         self.web = None;
-        self.waiting = None;
-        self.owed = 0;
-        self.showing.fetch_add(1, Ordering::Relaxed);
-        self.room = Room::Home;
-        self.home.arrive();
+        self.step_back();
+    }
+
+    /// Follows a word out of the book being read, to a page of the other
+    /// places it leads.
+    fn follow(&mut self, word: String, here: String) {
+        self.seeks += 1;
+        let token = self.seeks;
+        self.waiting = Some((token, None, 0));
+        if let Some(r) = self.reader.as_mut() {
+            r.asking = Some(format!("Following “{word}”…   esc  never mind"));
+        }
+        let (tx, volumes) = (self.tx.clone(), self.shelf.volumes.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Done::Page(token, thread::follow(&word, &volumes, &here)));
+        });
+    }
+
+    /// Keeps a sentence from the book being read.
+    fn keep_line(&mut self, words: String, block: u32) {
+        let Some(r) = self.reader.as_mut() else { return };
+        if self.home.kept.iter().any(|k| k.words == words) {
+            return r.say("You have kept that one already.");
+        }
+        let mut books = self.shelf.volumes.iter().chain(&self.guests);
+        let Some(v) = books.find(|v| v.id == r.id) else { return };
+        let on = days::Date::today().stamp();
+        let line = lines::Kept { words, book: v.id, block: Some(block), title: v.title.clone(), author: v.author.clone(), on };
+        self.home.kept = lines::change(|all| all.insert(0, line));
+        r.say("Kept. The cat will remember it.");
     }
 
     fn lamp(&mut self) {
@@ -385,7 +578,10 @@ impl App {
         match ask {
             Ask::Nothing => {}
             Ask::Close => self.close_web(),
-            Ask::Open(to) => self.send_for(Some(to), 0),
+            Ask::Open(to) => match thread::at(&to) {
+                Some(errand) => self.go(errand),
+                None => self.send_for(Some(to), 0),
+            },
             Ask::Another => self.send_for(None, 0),
             Ask::Keep => self.keep(),
             Ask::Lamp => self.lamp(),
@@ -406,12 +602,17 @@ impl App {
     }
 
     fn sync_place(&mut self) {
-        let Some(r) = &self.reader else { return };
+        let Some(r) = self.reader.as_ref().filter(|r| !r.visiting) else { return };
         if let Some(i) = self.shelf.find(r.id) {
-            let (block, line) = r.anchor();
+            let ((block, at), line) = (r.anchor(), r.line());
+            let words = r.words();
             let v = &mut self.shelf.volumes[i];
+            if !words.is_empty() {
+                v.words = words;
+            }
             v.block = block;
             v.line = line;
+            v.at = Some(at);
             v.page = r.page;
             v.pages = r.pages();
             self.shelf.save();
@@ -424,8 +625,8 @@ impl App {
         }
         let v = self.shelf.volumes.remove(idx);
         self.shelf.volumes.insert(0, v);
-        self.home.sel = 0;
-        (self.home.seeking, self.waiting) = (false, None);
+        self.home.choose(0);
+        (self.home.seeking, self.waiting) = (None, None);
         // A page kept from the web opens as a page, from the copy kept.
         let v = &self.shelf.volumes[0];
         if v.is_page() {
@@ -441,18 +642,193 @@ impl App {
             }
             return;
         }
+        let id = v.id;
+        if !self.on_disk(id) {
+            if self.room == Room::Catalog {
+                self.cat.note = Some("Its pages are gone. Sending for them again.".into());
+            }
+            return self.go(Errand { book: id, block: None, words: String::new() });
+        }
         match Reader::open(&self.shelf.volumes[0], self.size.0, self.size.1, &self.gfx, &self.prefs) {
             Ok(r) => {
+                self.step_out();
                 self.reader = Some(r);
                 self.room = Room::Reader;
                 self.sync_place();
                 self.want_pictures();
             }
             Err(_) => {
-                self.room = Room::Home;
-                self.home.arrive();
-                self.say("Couldn't open that book.");
+                if self.room == Room::Catalog {
+                    self.room = Room::Home;
+                    self.home.arrive();
+                }
+                self.tell("Couldn't open that book.");
             }
+        }
+    }
+
+    /// Opens a book at certain words, sending for it first when it is not
+    /// here.
+    fn go(&mut self, errand: Errand) {
+        if self.on_disk(errand.book) {
+            return self.visit(&errand);
+        }
+        self.seeks += 1;
+        let token = self.seeks;
+        self.waiting = Some((token, None, 0));
+        match self.web.as_mut().filter(|_| self.room == Room::Web) {
+            Some(w) => w.opening = Some("Finding the page…".into()),
+            None => {
+                self.home.seeking = Some("Finding the page");
+                self.voice = None;
+            }
+        }
+        // A count of its own, so that a book called off adds nothing to it.
+        let coming = Arc::new(AtomicU64::new(0));
+        self.coming = (token, coming.clone());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let found = catalog::fetch_book(errand.book, &coming);
+            let _ = tx.send(Done::Leaf(token, errand, found));
+        });
+    }
+
+    /// The last thing done before leaving. A book that was only looked
+    /// into is let go, unless it is on the shelf by now, put there from
+    /// this window or another.
+    fn shut(&mut self) {
+        self.sync_web();
+        self.shelf.save();
+        let shelf = Shelf::load();
+        self.guests.iter().filter(|v| shelf.find(v.id).is_none()).for_each(discard);
+    }
+
+    /// Puts a book on the top of the pile, and stays on whatever was
+    /// chosen, which may be a row further down now.
+    fn shelve(&mut self, v: Volume) {
+        let chosen = self.home.chosen(&self.shelf);
+        let id = match chosen {
+            Some(Row::Book(i)) => Some(self.shelf.volumes[i].id),
+            _ => None,
+        };
+        self.shelf.volumes.retain(|o| o.id != v.id);
+        self.shelf.volumes.insert(0, v);
+        match (id.and_then(|id| self.shelf.find(id)), chosen) {
+            (Some(i), _) => self.home.choose(i),
+            (None, Some(Row::Kept)) => self.home.choose(self.shelf.volumes.len()),
+            _ => {}
+        }
+    }
+
+    /// Whether the file of a book is where it should be. In another
+    /// window it may have been moved, or taken off the shelf.
+    fn on_disk(&mut self, id: u32) -> bool {
+        let is = |v: &Volume| paths::books().join(&v.file).exists();
+        let Some(v) = self.volume(id) else { return false };
+        if is(v) {
+            return true;
+        }
+        let there = Shelf::load().volumes.into_iter().find(|v| v.id == id && is(v));
+        let ours = self.shelf.volumes.iter_mut().chain(&mut self.guests).find(|v| v.id == id);
+        match (there, ours) {
+            (Some(there), Some(ours)) => {
+                ours.file = there.file;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A book on the shelf, or one that is only being looked into.
+    fn volume(&self, id: u32) -> Option<&Volume> {
+        self.shelf.volumes.iter().chain(&self.guests).find(|v| v.id == id)
+    }
+
+    /// Opens a book that is here at certain words, and says whose they
+    /// are.
+    fn visit(&mut self, errand: &Errand) {
+        let (id, words) = (errand.book, errand.words.as_str());
+        self.home.find(id);
+        let Some(v) = self.volume(id) else { return };
+        let who = match days::known(id, words) {
+            Some(leaf) => leaf.signed(),
+            None if v.author.is_empty() => format!("{}.", v.title),
+            None => format!("{}. {}.", v.author, v.title),
+        };
+        match Reader::open(v, self.size.0, self.size.1, &self.gfx, &self.prefs) {
+            Ok(mut r) => {
+                r.visiting = true;
+                if r.seek(words, errand.block) {
+                    r.sign(who);
+                } else {
+                    r.say("Those words are not where they were.");
+                }
+                self.step_out();
+                self.reader = Some(r);
+                self.room = Room::Reader;
+            }
+            Err(_) => self.tell("Couldn't open that book."),
+        }
+    }
+
+    /// A page was turned. Someone who only looked into a book they had
+    /// begun keeps their old place in it until they have read on a while.
+    fn turned(&mut self) {
+        let Some(r) = self.reader.as_mut() else { return };
+        if r.visiting {
+            let begun = self.shelf.volumes.iter().any(|v| v.id == r.id && v.page > 0);
+            if begun && r.turns < SETTLED {
+                return;
+            }
+            r.visiting = false;
+            let id = r.id;
+            let Some(v) = self.volume(id).cloned() else { return };
+            self.guests.retain(|v| v.id != id);
+            self.shelve(v);
+            // The same book may still be open where the way here began.
+            // This is the place in it now, and that one is only a visit.
+            for behind in &mut self.trail {
+                if let Behind::Book(r) = behind
+                    && r.id == id
+                {
+                    (r.visiting, r.turns) = (true, 0);
+                }
+            }
+            self.want_pictures();
+        }
+        self.sync_place();
+    }
+
+    fn got_leaf(&mut self, token: u64, errand: Errand, res: Result<String, String>) {
+        let id = errand.book;
+        let wanted = self.waiting.take_if(|w| w.0 == token).is_some();
+        if wanted {
+            self.arrived();
+        }
+        match res {
+            Ok(file) => {
+                // One called off while it was on its way is kept by, in
+                // case it is asked for again.
+                match self.shelf.volumes.iter_mut().chain(&mut self.guests).find(|v| v.id == id) {
+                    Some(v) => v.file = file,
+                    None => self.guests.push(volume(id, file, self.catalog.as_ref())),
+                }
+                match self.shelf.find(id).filter(|_| errand.words.is_empty()) {
+                    _ if !wanted => {}
+                    // No words in particular: the place it was left at.
+                    Some(i) => self.open(i),
+                    None => self.visit(&errand),
+                }
+            }
+            Err(_) if wanted => match days::known(id, &errand.words) {
+                // Who it was is no secret to leaf, book or no book.
+                Some(leaf) => {
+                    self.home.find(id);
+                    self.tell(&format!("{}. The book is out of reach just now.", leaf.who));
+                }
+                None => self.tell("Couldn't get that book. Check your connection."),
+            },
+            Err(_) => {}
         }
     }
 
@@ -483,19 +859,25 @@ impl App {
             if !old.contains('/') && !old.contains("..") && old != self.shelf.volumes[i].file {
                 let _ = std::fs::remove_file(paths::books().join(&old));
             }
-            if self.reader.as_ref().is_some_and(|r| r.id == id) {
-                if let Ok(mut r) = Reader::open(&self.shelf.volumes[i], self.size.0, self.size.1, &self.gfx, &self.prefs) {
-                    r.quiet();
-                    self.reader = Some(r);
-                    self.sync_place();
+            // The book on screen is opened again with its pictures in it,
+            // and so is any copy left open on the way here.
+            let left = self.trail.iter_mut().filter_map(|b| match b {
+                Behind::Book(r) => Some(r),
+                Behind::Page(_) => None,
+            });
+            for old in left.chain(self.reader.as_mut()).filter(|r| r.id == id) {
+                if let Ok(mut new) = Reader::open(&self.shelf.volumes[i], self.size.0, self.size.1, &self.gfx, &self.prefs) {
+                    new.take_over(old);
+                    *old = new;
                 }
             }
+            self.sync_place();
         }
-        if let Some(r) = self.reader.as_mut() {
-            if r.id == id {
-                r.fetching = false;
-            }
-        }
+        let left = self.trail.iter_mut().filter_map(|b| match b {
+            Behind::Book(r) => Some(r),
+            Behind::Page(_) => None,
+        });
+        left.chain(self.reader.as_mut()).filter(|r| r.id == id).for_each(|r| r.fetching = false);
         // Taken off the shelf while its pictures were on their way.
         if self.shelf.find(id).is_none() {
             let _ = std::fs::remove_dir_all(paths::books().join(id.to_string()));
@@ -510,7 +892,7 @@ impl App {
     }
 
     fn enter_catalog(&mut self) {
-        (self.home.seeking, self.waiting) = (false, None);
+        (self.home.seeking, self.waiting) = (None, None);
         self.room = Room::Catalog;
         self.cat.note = None;
         if self.catalog.is_some() || self.cat.busy.is_some() {
@@ -547,13 +929,20 @@ impl App {
         self.cat.busy = Some(Busy::Book);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Done::Book(id, catalog::fetch_book(id)));
+            let _ = tx.send(Done::Book(id, catalog::fetch_book(id, &AtomicU64::new(0))));
         });
     }
 
     fn on_done(&mut self, d: Done) {
         match d {
             Done::Pictures(id, res) => self.got_pictures(id, res),
+            Done::Leaf(token, errand, res) => self.got_leaf(token, errand, res),
+            Done::Words(id, words) => {
+                if let Some(i) = self.shelf.find(id).filter(|&i| self.shelf.volumes[i].words.is_empty()) {
+                    self.shelf.volumes[i].words = words;
+                    self.shelf.save();
+                }
+            }
             Done::Page(token, found) => self.got_page(token, found),
             Done::Pic(serial, ix, art) => {
                 if let Some(w) = self.web.as_mut().filter(|w| w.doc.serial == serial) {
@@ -577,15 +966,9 @@ impl App {
                 self.cat.busy = None;
                 match res {
                     Ok(file) => {
-                        let (title, author) = self
-                            .catalog
-                            .as_ref()
-                            .and_then(|c| c.cards.iter().find(|k| k.id == id))
-                            .map(|k| (k.title.clone(), catalog::pretty_author(&k.authors)))
-                            .unwrap_or_else(|| (format!("No. {id}"), String::new()));
                         if self.shelf.find(id).is_none() {
-                            let from = String::new();
-                            self.shelf.volumes.insert(0, Volume { id, title, author, file, block: 0, line: 0, page: 0, pages: 0, from });
+                            self.guests.retain(|v| v.id != id);
+                            self.shelve(volume(id, file, self.catalog.as_ref()));
                             self.shelf.save();
                         }
                         if self.room == Room::Catalog {
@@ -594,6 +977,7 @@ impl App {
                             }
                         } else {
                             self.say("Book added.");
+                            self.read_ahead();
                         }
                     }
                     Err(e) => {
@@ -633,33 +1017,44 @@ impl App {
                 let ask = self.web.as_mut().map_or(Ask::Close, |w| w.key(k));
                 self.answer(ask);
             }
+            Room::Reader if k.code == KeyCode::Esc && self.waiting.is_some() => {
+                self.waiting = None;
+                self.arrived();
+            }
             Room::Reader => {
                 let act = match self.reader.as_mut() {
                     Some(r) => r.key(k, &mut self.prefs),
                     None => Act::Close,
                 };
-                match act {
-                    Act::None => {}
-                    Act::Turned => self.sync_place(),
-                    Act::Close => {
-                        self.sync_place();
-                        self.reader = None;
-                        self.room = Room::Home;
-                        self.home.arrive();
-                    }
-                }
+                self.act(act);
             }
         }
     }
 
+    /// Does what the reader asks of the house.
+    fn act(&mut self, act: Act) {
+        match act {
+            Act::None => {}
+            Act::Turned => self.turned(),
+            Act::Close => {
+                self.sync_place();
+                self.reader = None;
+                self.step_back();
+            }
+            Act::Follow(word, here) => self.follow(word, here),
+            Act::Keep(words, block) => self.keep_line(words, block),
+        }
+    }
+
     fn door_key(&mut self, k: KeyEvent) {
-        let n = self.shelf.volumes.len();
+        let rows = self.home.rows(&self.shelf);
+        let chosen = self.home.chosen(&self.shelf);
         // While a page is being looked for, the keys that would go
         // somewhere else wait, and esc calls it off.
-        if self.home.seeking {
+        if self.home.seeking.is_some() {
             match k.code {
                 KeyCode::Esc => {
-                    (self.home.seeking, self.waiting) = (false, None);
+                    (self.home.seeking, self.waiting) = (None, None);
                     return;
                 }
                 KeyCode::Enter | KeyCode::Delete | KeyCode::Char(' ' | 'o' | 's' | '/' | 'x' | 'r') => return,
@@ -667,11 +1062,15 @@ impl App {
             }
         }
         if self.home.confirm {
-            if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) && self.home.sel < n {
-                let v = self.shelf.volumes.remove(self.home.sel);
-                discard(&v);
-                self.shelf.save();
-                self.home.sel = self.home.sel.min(self.shelf.volumes.len().saturating_sub(1));
+            match (k.code, chosen) {
+                (KeyCode::Char('y' | 'Y'), Some(Row::Book(i))) => {
+                    let v = self.shelf.volumes.remove(i);
+                    discard(&v);
+                    self.shelf.save();
+                    self.home.sel = self.home.sel.min(self.home.rows(&self.shelf).saturating_sub(1));
+                }
+                (KeyCode::Char('y' | 'Y'), Some(Row::Kept)) => self.home.let_go(&self.shelf),
+                _ => {}
             }
             self.home.confirm = false;
             return;
@@ -682,23 +1081,40 @@ impl App {
                 self.home.glanced = Some(Instant::now());
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.home.sel + 1 < n {
+                if self.home.sel + 1 < rows {
                     self.home.sel += 1;
                 }
                 self.home.glanced = Some(Instant::now());
             }
-            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('o') => {
-                if n > 0 {
-                    self.open(self.home.sel);
+            KeyCode::Left | KeyCode::Right => {
+                if let Some(row) = chosen {
+                    self.home.turn(row, k.code == KeyCode::Right);
+                    self.home.glanced = Some(Instant::now());
                 }
             }
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('o') => match chosen {
+                Some(Row::Book(i)) => self.open(i),
+                Some(Row::Today) => {
+                    if let Some(l) = self.home.leaf() {
+                        self.go(Errand { book: l.book, block: None, words: l.words.to_string() });
+                    }
+                }
+                Some(Row::Kept) => {
+                    let all = thread::commonplace(&self.home.kept);
+                    if let Some(doc) = page::Doc::read(&all.url, &all.bytes) {
+                        self.show(doc, None);
+                    }
+                }
+                None => {}
+            },
             KeyCode::Char('s') | KeyCode::Char('/') => self.enter_catalog(),
             KeyCode::Char('r') => self.send_for(None, 0),
-            KeyCode::Char('p') => self.home.cat.stroke(),
+            KeyCode::Char('p') => self.home.stroke(&self.shelf),
+            KeyCode::Char('?') => self.say("p  stroke the cat   d  day or night   ← →  turn a leaf"),
             // The lamp, which the reader has under the same key.
             KeyCode::Char('d') => self.lamp(),
             KeyCode::Char('x') | KeyCode::Delete => {
-                if n > 0 {
+                if matches!(chosen, Some(Row::Book(_) | Row::Kept)) {
                     self.home.confirm = true;
                 }
             }
@@ -709,7 +1125,8 @@ impl App {
 
     /// The mouse, at the door and in the catalog. A title under it is
     /// the one chosen, a click opens it, and the wheel moves along the
-    /// list. In a book the mouse is left to the terminal.
+    /// list. In a book the mouse is left to the terminal, except to point
+    /// at a word.
     fn mouse(&mut self, m: MouseEvent) {
         let (col, row) = (m.column as i32, m.row as i32);
         let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
@@ -725,10 +1142,10 @@ impl App {
                         }
                     }
                     MouseEventKind::Down(MouseButton::Left) => match under {
-                        Some(Touch::Cat) => self.home.cat.stroke(),
+                        Some(Touch::Cat) => self.home.stroke(&self.shelf),
                         Some(Touch::Row(i)) if self.home.free() => {
                             self.home.sel = i;
-                            self.open(i);
+                            self.key(press(KeyCode::Enter));
                         }
                         Some(Touch::Key(code)) => self.key(press(code)),
                         _ => {}
@@ -763,7 +1180,11 @@ impl App {
                 let ask = self.web.as_mut().map_or(Ask::Nothing, |w| w.mouse(m));
                 self.answer(ask);
             }
-            Room::Reader => {}
+            Room::Reader => {
+                let (cols, rows) = self.size;
+                let act = self.reader.as_mut().map_or(Act::None, |r| r.mouse(m, cols, rows));
+                self.act(act);
+            }
         }
     }
 
@@ -828,8 +1249,8 @@ fn run(term: &mut DefaultTerminal, gfx: Gfx, first: Option<String>) -> io::Resul
         app.size = (sz.width, sz.height);
         // The mouse works at the door, in the catalog and on a page from
         // the web. In a book it belongs to the terminal, so that a passage
-        // can be marked.
-        if mouse != (app.room != Room::Reader) {
+        // can be marked, until a word is being pointed at.
+        if mouse != (app.room != Room::Reader || app.reader.as_ref().is_some_and(|r| r.pointing())) {
             mouse = !mouse;
             if mouse { execute!(out, EnableMouseCapture)? } else { execute!(out, DisableMouseCapture)? }
         }
@@ -873,7 +1294,9 @@ fn run(term: &mut DefaultTerminal, gfx: Gfx, first: Option<String>) -> io::Resul
             app.shown = sig;
         }
         let wait = match app.room {
-            // Often enough for the cat to blink.
+            // While the words come up, often enough to look like ink, and
+            // after that often enough for the cat to blink.
+            Room::Home if app.home.inking() => Some(Duration::from_millis(33)),
             Room::Home => Some(Duration::from_millis(100)),
             Room::Catalog => Some(Duration::from_millis(120)),
             // A page waits on a key too, unless something on it moves or
@@ -885,8 +1308,8 @@ fn run(term: &mut DefaultTerminal, gfx: Gfx, first: Option<String>) -> io::Resul
             // The reader waits on a key and nothing else, except while the
             // keys are still named on the page or pictures are on their way.
             Room::Reader => {
-                let hint = app.reader.as_ref().and_then(|r| r.hint_left()).map(|d| d + Duration::from_millis(30));
-                let jobs = (app.jobs > 0).then_some(Duration::from_millis(150));
+                let hint = app.reader.as_ref().and_then(|r| r.stir()).map(|d| d + Duration::from_millis(30));
+                let jobs = (app.jobs > 0 || app.waiting.is_some()).then_some(Duration::from_millis(150));
                 match (hint, jobs) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
@@ -919,8 +1342,7 @@ fn run(term: &mut DefaultTerminal, gfx: Gfx, first: Option<String>) -> io::Resul
         execute!(out, DisableMouseCapture)?;
     }
     out.flush()?;
-    app.sync_web();
-    app.shelf.save();
+    app.shut();
     Ok(())
 }
 
@@ -936,7 +1358,7 @@ fn dump(args: &[String]) -> io::Result<()> {
     let base = file.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
     let aspect = args.iter().any(|a| a == "--images").then_some(0.5);
     let loose = args.iter().any(|a| a == "--loose");
-    let laid = layout::lay_out(&book, num(1, 60), num(2, 30), loose, &reader::fit_for(&base, aspect));
+    let laid = layout::lay_out(&book, num(1, 60), num(2, 30), loose, &reader::fit_for(&base, aspect), None);
     let (from, to) = (num(3, 1), num(4, usize::MAX));
     let marks = args.iter().any(|a| a == "--anchors");
     for (i, p) in laid.pages.iter().enumerate() {
@@ -979,7 +1401,7 @@ fn main() -> io::Result<()> {
         Some("--dump") => return dump(&args[2..]),
         Some("--fetch") => {
             let id = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-            println!("{:?}", catalog::fetch_archive(id).or_else(|_| catalog::fetch_book(id)));
+            println!("{:?}", catalog::fetch_archive(id).or_else(|_| catalog::fetch_book(id, &AtomicU64::new(0))));
             return Ok(());
         }
         // For looking at how a page from the web is set, without opening
@@ -1025,6 +1447,28 @@ fn main() -> io::Result<()> {
             }
             return Ok(());
         }
+        // What was written on this day, for the top of a new terminal.
+        Some("today") => {
+            let date = days::Date::today();
+            let leaves = date.leaves();
+            if !leaves.is_empty() {
+                // Another of them each time, and whose it is only once
+                // that has been found out.
+                let leaf = &leaves[dice::Dice::new().roll(0, leaves.len() as i32 - 1) as usize];
+                let known = prefs::found(&date.stamp()).contains(&leaf.book);
+                println!();
+                paint::set(leaf.words, 64, 12).iter().for_each(|l| println!("  {l}"));
+                println!("\n  {}\n", if known { leaf.told() } else { leaf.riddle(64) });
+            }
+            return Ok(());
+        }
+        Some("--help") | Some("-h") => {
+            println!("leaf          opens the door");
+            println!("leaf today    prints a few lines written on this day, for the top of a new terminal");
+            println!("leaf ADDRESS  opens a page from the web");
+            println!("\nEverything else is inside. The keys are named along the bottom, and ? names the rest.");
+            return Ok(());
+        }
         Some("--version") | Some("-V") => {
             println!("leaf {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -1033,15 +1477,128 @@ fn main() -> io::Result<()> {
     }
     let gfx = Gfx::start();
     let mut term = ratatui::init();
-    // If leaf falls over, the terminal gets its mouse back.
+    // If leaf falls over, the terminal gets its mouse back. Something that
+    // goes wrong off to one side is no reason to shut the door.
     let fallen = std::panic::take_hook();
+    let main = std::thread::current().id();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(io::stdout(), DisableMouseCapture);
-        fallen(info);
+        if std::thread::current().id() == main {
+            let _ = execute!(io::stdout(), DisableMouseCapture);
+            fallen(info);
+        }
     }));
     let first = args.get(1).filter(|a| a.starts_with("http://") || a.starts_with("https://")).cloned();
     let res = run(&mut term, gfx, first);
     let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A shelf with books on it, each of forty chapters, and a door to
+    /// come in by.
+    fn house(name: &str, books: &[u32]) -> (App, std::path::PathBuf) {
+        let dir = paths::tests::move_in(name);
+        books.iter().for_each(|&id| print(id));
+        let volumes: Vec<Volume> = books.iter().map(|&id| volume(id, format!("{id}.html"), None)).collect();
+        std::fs::write(paths::shelf(), serde_json::json!({ "volumes": volumes }).to_string()).unwrap();
+        (App::new(Gfx::none()), dir)
+    }
+
+    fn print(id: u32) {
+        let chapter = |i: i32| format!("<h2>CHAPTER {i}</h2><p>In chapter {i} of book {id} there is a lantern.</p>");
+        std::fs::write(paths::books().join(format!("{id}.html")), (1..=40).map(chapter).collect::<String>()).unwrap();
+    }
+
+    fn press(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            let code = if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) };
+            app.key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+    }
+
+    fn lantern(id: u32, chapter: i32) -> Errand {
+        Errand { book: id, block: None, words: format!("In chapter {chapter} of book {id} there is a lantern.") }
+    }
+
+    fn page(app: &App, id: u32) -> usize {
+        app.shelf.volumes[app.shelf.find(id).unwrap()].page
+    }
+
+    #[test]
+    fn a_visit_moves_nothing_until_you_read_on() {
+        let (mut app, dir) = house("visit", &[1, 2]);
+        app.open(1);
+        press(&mut app, "          ");
+        let place = page(&app, 2);
+        assert!(place >= 10);
+        // Out of the book, to another place in the same one, and a look
+        // over the page.
+        app.go(lantern(2, 30));
+        press(&mut app, "  ");
+        assert_eq!(page(&app, 2), place);
+        press(&mut app, "      ");
+        let there = page(&app, 2);
+        assert!(there > 30, "{there}");
+        // The first copy is still open on the way home, and changes nothing.
+        press(&mut app, "qq");
+        assert!(app.room == Room::Home);
+        assert_eq!(page(&app, 2), there);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_book_only_looked_into_goes_when_leaf_closes() {
+        let (mut app, dir) = house("guest", &[1]);
+        let mut other = App::new(Gfx::none());
+        for app in [&mut app, &mut other] {
+            for id in [7, 8] {
+                print(id);
+                app.waiting = Some((1, None, 0));
+                app.got_leaf(1, lantern(id, 5), Ok(format!("{id}.html")));
+                assert!(app.room == Room::Reader && app.shelf.find(id).is_none());
+            }
+        }
+        // The second was read on in here, and only looked at there.
+        press(&mut app, " ");
+        assert_eq!(app.shelf.find(8), Some(0));
+        other.shut();
+        app.shut();
+        let on_disk = |id: u32| dir.join(format!("books/{id}.html")).exists();
+        assert!(on_disk(1) && on_disk(8) && !on_disk(7));
+        assert_eq!(Shelf::load().volumes.iter().map(|v| v.id).collect::<Vec<_>>(), [8, 1]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_book_arriving_does_not_change_what_is_being_removed() {
+        let (mut app, dir) = house("remove", &[1, 2, 3]);
+        app.home.choose(1);
+        press(&mut app, "x");
+        print(9);
+        app.on_done(Done::Book(9, Ok("9.html".into())));
+        press(&mut app, "y");
+        assert_eq!(app.shelf.volumes.iter().map(|v| v.id).collect::<Vec<_>>(), [9, 1, 3]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_book_whose_pages_are_gone_is_known_to_be() {
+        let (mut app, dir) = house("gone", &[1, 2]);
+        std::fs::remove_file(dir.join("books/1.html")).unwrap();
+        std::fs::create_dir_all(dir.join("books/2")).unwrap();
+        std::fs::rename(dir.join("books/2.html"), dir.join("books/2/2.html")).unwrap();
+        assert!(!app.on_disk(1) && !app.on_disk(2));
+        // Another window has said where the second went.
+        let mut there = Shelf::load();
+        there.volumes[1].file = "2/2.html".into();
+        there.save();
+        assert!(!app.on_disk(1) && app.on_disk(2));
+        app.open(1);
+        assert!(app.room == Room::Reader);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

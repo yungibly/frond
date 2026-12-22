@@ -476,7 +476,9 @@ impl Pager {
 
 /// Turns a book into pages of one shape. The same shape always gives the
 /// same pages.
-pub fn lay_out(book: &Book, measure: usize, text_h: usize, loose: bool, fit: Fit) -> Laid {
+/// `fresh` is a line that must begin a page, when there is one: its block,
+/// and which of the block's lines it is.
+pub fn lay_out(book: &Book, measure: usize, text_h: usize, loose: bool, fit: Fit, fresh: Option<(u32, u32)>) -> Laid {
     let text_h = text_h.max(3);
     let mut toc: Vec<TocEntry> = Vec::new();
     let mut p = Pager {
@@ -554,6 +556,12 @@ pub fn lay_out(book: &Book, measure: usize, text_h: usize, loose: bool, fit: Fit
                 p.turn();
             }
         }
+        let fresh = fresh.filter(|f| f.0 == bi as u32).map(|f| f.1 as usize);
+        if fresh == Some(0) {
+            while !p.cur.is_empty() {
+                p.turn();
+            }
+        }
         let need = if c.keep_next { n + c.after + 2 } else if !c.split { n } else { n.min(2) };
         let mut gap;
         loop {
@@ -578,10 +586,17 @@ pub fn lay_out(book: &Book, measure: usize, text_h: usize, loose: bool, fit: Fit
         let mut placed = 0;
         while placed < n {
             let room = text_h.saturating_sub(p.cur.len());
-            let rest = n - placed;
+            let stop = fresh.filter(|&f| f > placed && f < n).unwrap_or(n);
+            let rest = stop - placed;
             if rest <= room {
-                p.cur.extend(c.lines[placed..].iter().cloned().map(Some));
-                placed = n;
+                p.cur.extend(c.lines[placed..stop].iter().cloned().map(Some));
+                placed = stop;
+                if stop < n {
+                    p.turn();
+                    if !p.cur.is_empty() {
+                        p.cur.push(None);
+                    }
+                }
             } else {
                 let mut k = room;
                 if c.split && rest - k == 1 && k > 2 {

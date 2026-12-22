@@ -103,6 +103,11 @@ pub fn site_of(url: &str) -> String {
 
 /// True for an address on the reader's own machine or their own network.
 fn near(url: &str) -> bool {
+    // A page leaf made is made of what strangers sent, and is trusted no
+    // further than they are.
+    if url.starts_with("leaf:") {
+        return false;
+    }
     let host = url.split("://").nth(1).unwrap_or(url);
     let host = host.split(['/', '?', '#']).next().unwrap_or(host);
     let host = host.rsplit('@').next().unwrap_or(host).to_ascii_lowercase();
@@ -140,11 +145,17 @@ pub fn apart(url: &str) -> (&str, Option<&str>) {
 /// reader's own machine, leads nowhere here.
 pub fn join(base: &str, href: &str) -> Option<String> {
     let href = href.trim().chars().filter(|c| !c.is_control()).collect::<String>().replace('\\', "/").replace(' ', "%20");
-    if href.is_empty() || href.len() > 2000 {
+    let ours = href.starts_with("leaf:") && base.starts_with("leaf:");
+    if href.is_empty() || href.len() > if ours { 20_000 } else { 2000 } {
         return None;
     }
     let lower = href.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(href);
+    }
+    // The pages leaf makes for itself may point into books. A page from
+    // anywhere else may not.
+    if ours {
         return Some(href);
     }
     if let Some((scheme, _)) = href.split_once(':')
