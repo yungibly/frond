@@ -10,7 +10,7 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 /// Left alone this long, the cat goes to sleep.
@@ -79,7 +79,7 @@ impl Frame {
             _ => (line + 2, 0, 0, 1),
         };
         let label = said + most + air;
-        let top = if most > 0 { label + 2 + air } else { line + 2 };
+        let top = if most > 0 { label + 2 + air } else { line + if h < 9 { 1 } else { 2 } };
         Some(Frame { cw, x0, y0, tx: x0 + 1, right: x0 + cw - 1, line, sky, said, most, label, top, step })
     }
 
@@ -137,6 +137,8 @@ pub struct Home {
     pub come: Option<String>,
     /// What was drawn where, for the mouse.
     spots: RefCell<Vec<Spot>>,
+    /// The first of the rows that move which is showing.
+    first: Cell<usize>,
 }
 
 /// What the words of a book on the shelf are, by how far into it you are.
@@ -172,6 +174,7 @@ impl Home {
             seeking: None,
             come: None,
             spots: RefCell::new(Vec::new()),
+            first: Cell::new(0),
         }
     }
 
@@ -455,7 +458,15 @@ impl Home {
         // Today's leaf stays where it is, and the shelf moves under it.
         let still = if shown > 1 { self.lead() } else { 0 };
         let window = (shown - still).max(1);
-        let start = still + self.sel.saturating_sub(still + window / 2).min(rows.saturating_sub(still + window));
+        // They move no further than it takes to show the one chosen, so
+        // that nothing slips out from under the mouse.
+        let first = match self.sel.checked_sub(still) {
+            Some(at) => self.first.get().clamp((at + 1).saturating_sub(window), at),
+            None => self.first.get(),
+        };
+        let first = first.min(rows.saturating_sub(still + window));
+        self.first.set(first);
+        let start = still + first;
         let more = on(p.paper, p.faint);
         if start + window < rows {
             put(buf, tx, top + shown as i32 * step - i32::from(step > 1), "· · ·", more);

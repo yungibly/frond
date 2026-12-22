@@ -642,6 +642,13 @@ impl App {
             }
             return;
         }
+        let id = v.id;
+        if !self.on_disk(id) {
+            if self.room == Room::Catalog {
+                self.cat.note = Some("Its pages are gone. Sending for them again.".into());
+            }
+            return self.go(Errand { book: id, block: None, words: String::new() });
+        }
         match Reader::open(&self.shelf.volumes[0], self.size.0, self.size.1, &self.gfx, &self.prefs) {
             Ok(r) => {
                 self.step_out();
@@ -663,7 +670,7 @@ impl App {
     /// Opens a book at certain words, sending for it first when it is not
     /// here.
     fn go(&mut self, errand: Errand) {
-        if self.volume(errand.book).is_some() {
+        if self.on_disk(errand.book) {
             return self.visit(&errand);
         }
         self.seeks += 1;
@@ -684,6 +691,52 @@ impl App {
             let found = catalog::fetch_book(errand.book, &coming);
             let _ = tx.send(Done::Leaf(token, errand, found));
         });
+    }
+
+    /// The last thing done before leaving. A book that was only looked
+    /// into is let go, unless it is on the shelf by now, put there from
+    /// this window or another.
+    fn shut(&mut self) {
+        self.sync_web();
+        self.shelf.save();
+        let shelf = Shelf::load();
+        self.guests.iter().filter(|v| shelf.find(v.id).is_none()).for_each(discard);
+    }
+
+    /// Puts a book on the top of the pile, and stays on whatever was
+    /// chosen, which may be a row further down now.
+    fn shelve(&mut self, v: Volume) {
+        let chosen = self.home.chosen(&self.shelf);
+        let id = match chosen {
+            Some(Row::Book(i)) => Some(self.shelf.volumes[i].id),
+            _ => None,
+        };
+        self.shelf.volumes.retain(|o| o.id != v.id);
+        self.shelf.volumes.insert(0, v);
+        match (id.and_then(|id| self.shelf.find(id)), chosen) {
+            (Some(i), _) => self.home.choose(i),
+            (None, Some(Row::Kept)) => self.home.choose(self.shelf.volumes.len()),
+            _ => {}
+        }
+    }
+
+    /// Whether the file of a book is where it should be. In another
+    /// window it may have been moved, or taken off the shelf.
+    fn on_disk(&mut self, id: u32) -> bool {
+        let is = |v: &Volume| paths::books().join(&v.file).exists();
+        let Some(v) = self.volume(id) else { return false };
+        if is(v) {
+            return true;
+        }
+        let there = Shelf::load().volumes.into_iter().find(|v| v.id == id && is(v));
+        let ours = self.shelf.volumes.iter_mut().chain(&mut self.guests).find(|v| v.id == id);
+        match (there, ours) {
+            (Some(there), Some(ours)) => {
+                ours.file = there.file;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// A book on the shelf, or one that is only being looked into.
@@ -729,12 +782,18 @@ impl App {
             }
             r.visiting = false;
             let id = r.id;
-            let v = match (self.shelf.find(id), self.guests.iter().position(|v| v.id == id)) {
-                (Some(i), _) => self.shelf.volumes.remove(i),
-                (None, Some(i)) => self.guests.remove(i),
-                (None, None) => return,
-            };
-            self.shelf.volumes.insert(0, v);
+            let Some(v) = self.volume(id).cloned() else { return };
+            self.guests.retain(|v| v.id != id);
+            self.shelve(v);
+            // The same book may still be open where the way here began.
+            // This is the place in it now, and that one is only a visit.
+            for behind in &mut self.trail {
+                if let Behind::Book(r) = behind
+                    && r.id == id
+                {
+                    (r.visiting, r.turns) = (true, 0);
+                }
+            }
             self.want_pictures();
         }
         self.sync_place();
@@ -750,11 +809,15 @@ impl App {
             Ok(file) => {
                 // One called off while it was on its way is kept by, in
                 // case it is asked for again.
-                if self.volume(id).is_none() {
-                    self.guests.push(volume(id, file, self.catalog.as_ref()));
+                match self.shelf.volumes.iter_mut().chain(&mut self.guests).find(|v| v.id == id) {
+                    Some(v) => v.file = file,
+                    None => self.guests.push(volume(id, file, self.catalog.as_ref())),
                 }
-                if wanted {
-                    self.visit(&errand);
+                match self.shelf.find(id).filter(|_| errand.words.is_empty()) {
+                    _ if !wanted => {}
+                    // No words in particular: the place it was left at.
+                    Some(i) => self.open(i),
+                    None => self.visit(&errand),
                 }
             }
             Err(_) if wanted => match days::known(id, &errand.words) {
@@ -905,7 +968,7 @@ impl App {
                     Ok(file) => {
                         if self.shelf.find(id).is_none() {
                             self.guests.retain(|v| v.id != id);
-                            self.shelf.volumes.insert(0, volume(id, file, self.catalog.as_ref()));
+                            self.shelve(volume(id, file, self.catalog.as_ref()));
                             self.shelf.save();
                         }
                         if self.room == Room::Catalog {
@@ -1279,9 +1342,7 @@ fn run(term: &mut DefaultTerminal, gfx: Gfx, first: Option<String>) -> io::Resul
         execute!(out, DisableMouseCapture)?;
     }
     out.flush()?;
-    app.sync_web();
-    app.shelf.save();
-    app.guests.iter().filter(|v| app.shelf.find(v.id).is_none()).for_each(discard);
+    app.shut();
     Ok(())
 }
 
@@ -1431,4 +1492,113 @@ fn main() -> io::Result<()> {
     let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A shelf with books on it, each of forty chapters, and a door to
+    /// come in by.
+    fn house(name: &str, books: &[u32]) -> (App, std::path::PathBuf) {
+        let dir = paths::tests::move_in(name);
+        books.iter().for_each(|&id| print(id));
+        let volumes: Vec<Volume> = books.iter().map(|&id| volume(id, format!("{id}.html"), None)).collect();
+        std::fs::write(paths::shelf(), serde_json::json!({ "volumes": volumes }).to_string()).unwrap();
+        (App::new(Gfx::none()), dir)
+    }
+
+    fn print(id: u32) {
+        let chapter = |i: i32| format!("<h2>CHAPTER {i}</h2><p>In chapter {i} of book {id} there is a lantern.</p>");
+        std::fs::write(paths::books().join(format!("{id}.html")), (1..=40).map(chapter).collect::<String>()).unwrap();
+    }
+
+    fn press(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            let code = if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) };
+            app.key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+    }
+
+    fn lantern(id: u32, chapter: i32) -> Errand {
+        Errand { book: id, block: None, words: format!("In chapter {chapter} of book {id} there is a lantern.") }
+    }
+
+    fn page(app: &App, id: u32) -> usize {
+        app.shelf.volumes[app.shelf.find(id).unwrap()].page
+    }
+
+    #[test]
+    fn a_visit_moves_nothing_until_you_read_on() {
+        let (mut app, dir) = house("visit", &[1, 2]);
+        app.open(1);
+        press(&mut app, "          ");
+        let place = page(&app, 2);
+        assert!(place >= 10);
+        // Out of the book, to another place in the same one, and a look
+        // over the page.
+        app.go(lantern(2, 30));
+        press(&mut app, "  ");
+        assert_eq!(page(&app, 2), place);
+        press(&mut app, "      ");
+        let there = page(&app, 2);
+        assert!(there > 30, "{there}");
+        // The first copy is still open on the way home, and changes nothing.
+        press(&mut app, "qq");
+        assert!(app.room == Room::Home);
+        assert_eq!(page(&app, 2), there);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_book_only_looked_into_goes_when_leaf_closes() {
+        let (mut app, dir) = house("guest", &[1]);
+        let mut other = App::new(Gfx::none());
+        for app in [&mut app, &mut other] {
+            for id in [7, 8] {
+                print(id);
+                app.waiting = Some((1, None, 0));
+                app.got_leaf(1, lantern(id, 5), Ok(format!("{id}.html")));
+                assert!(app.room == Room::Reader && app.shelf.find(id).is_none());
+            }
+        }
+        // The second was read on in here, and only looked at there.
+        press(&mut app, " ");
+        assert_eq!(app.shelf.find(8), Some(0));
+        other.shut();
+        app.shut();
+        let on_disk = |id: u32| dir.join(format!("books/{id}.html")).exists();
+        assert!(on_disk(1) && on_disk(8) && !on_disk(7));
+        assert_eq!(Shelf::load().volumes.iter().map(|v| v.id).collect::<Vec<_>>(), [8, 1]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_book_arriving_does_not_change_what_is_being_removed() {
+        let (mut app, dir) = house("remove", &[1, 2, 3]);
+        app.home.choose(1);
+        press(&mut app, "x");
+        print(9);
+        app.on_done(Done::Book(9, Ok("9.html".into())));
+        press(&mut app, "y");
+        assert_eq!(app.shelf.volumes.iter().map(|v| v.id).collect::<Vec<_>>(), [9, 1, 3]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_book_whose_pages_are_gone_is_known_to_be() {
+        let (mut app, dir) = house("gone", &[1, 2]);
+        std::fs::remove_file(dir.join("books/1.html")).unwrap();
+        std::fs::create_dir_all(dir.join("books/2")).unwrap();
+        std::fs::rename(dir.join("books/2.html"), dir.join("books/2/2.html")).unwrap();
+        assert!(!app.on_disk(1) && !app.on_disk(2));
+        // Another window has said where the second went.
+        let mut there = Shelf::load();
+        there.volumes[1].file = "2/2.html".into();
+        there.save();
+        assert!(!app.on_disk(1) && app.on_disk(2));
+        app.open(1);
+        assert!(app.room == Room::Reader);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

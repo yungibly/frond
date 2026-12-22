@@ -3,6 +3,10 @@ use std::path::{Path, PathBuf};
 
 /// Where leaf keeps what it has been given: the catalog, the books, your place in them.
 pub fn home() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = tests::HOME.with_borrow(|h| h.clone()) {
+        return p;
+    }
     let p = match std::env::var_os("LEAF_HOME") {
         Some(p) => PathBuf::from(p),
         None => dirs::data_dir()
@@ -61,8 +65,20 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    thread_local! {
+        /// A place of its own for a test that needs a whole house.
+        pub static HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub fn move_in(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("leaf-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(dir.join("books")).unwrap();
+        HOME.set(Some(dir.clone()));
+        dir
+    }
 
     #[test]
     fn a_file_that_cannot_be_read_is_put_aside_and_not_written_over() {

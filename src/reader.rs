@@ -285,13 +285,12 @@ impl Reader {
             note: None,
             asking: None,
         };
-        if vol.at.is_some() {
-            r.find_place();
-        } else {
+        if vol.at.is_none() {
             // From before places were kept by their letters.
-            r.page = r.left_of(r.laid.page_of((vol.block, vol.line)));
-            r.place = r.here();
+            let lines = r.lines_of(vol.block);
+            r.place.1 = lines.iter().take_while(|l| l.0 <= vol.line).last().map_or(0, |l| l.1);
         }
+        r.find_place();
         Ok(r)
     }
 
@@ -368,8 +367,10 @@ impl Reader {
             self.lay(Some((block, line)));
             self.mark();
         }
+        // With two pages side by side, a passage longer than one of them
+        // has to begin on the left.
         if let Some(m) = self.marks.first() {
-            self.page = self.left_of(m.0);
+            self.page = if cut(self) { m.0 } else { self.left_of(m.0) };
         }
         true
     }
@@ -1148,6 +1149,23 @@ mod tests {
     }
 
     #[test]
+    fn a_place_kept_by_its_line_is_kept_as_it_was() {
+        let prefs = Prefs { single: true, ..Prefs::default() };
+        let path = std::env::temp_dir().join(format!("leaf-{}-old2.html", std::process::id()));
+        std::fs::write(&path, format!("<p>{}</p>", "The keeper lit the lamp and read. ".repeat(200))).unwrap();
+        let file = path.to_string_lossy();
+        let mut vol: Volume = serde_json::from_value(serde_json::json!({"id": 1, "title": "", "author": "", "file": file})).unwrap();
+        (vol.block, vol.line) = (0, 47);
+        let mut r = Reader::open(&vol, 80, 24, &Gfx::none(), &prefs).unwrap();
+        let page = r.page;
+        for (cols, rows) in [(100, 40), (120, 50), (80, 24)] {
+            r.resize(cols, rows, &Gfx::none(), &prefs);
+        }
+        assert_eq!(r.page, page);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn what_was_come_for_is_never_cut_by_the_foot_of_the_page() {
         let (mut r, prefs) = book("cut");
         for i in 1..=40 {
@@ -1157,6 +1175,24 @@ mod tests {
                 assert!(r.seek(&words, None));
                 assert!(r.marks.iter().all(|m| m.0 == r.page), "{i} in {rows} rows");
             }
+        }
+    }
+
+    #[test]
+    fn a_passage_longer_than_a_page_has_two_when_they_are_side_by_side() {
+        let two = Prefs::default();
+        let words = "The keeper lit the lamp and sat down to read by it. ".repeat(12);
+        for ahead in 0..12 {
+            let html = format!("{}<p>{words}</p><p>After.</p>", "<p>A line before.</p>".repeat(ahead));
+            let path = std::env::temp_dir().join(format!("leaf-{}-long{ahead}.html", std::process::id()));
+            std::fs::write(&path, html).unwrap();
+            let file = path.to_string_lossy();
+            let vol: Volume = serde_json::from_value(serde_json::json!({"id": 1, "title": "", "author": "", "file": file})).unwrap();
+            let mut r = Reader::open(&vol, 130, 14, &Gfx::none(), &two).unwrap();
+            let _ = std::fs::remove_file(path);
+            assert!(r.seek(&words, None));
+            assert!(r.marks.len() > r.shape.text_h && r.marks.len() < 2 * r.shape.text_h, "{} rows", r.marks.len());
+            assert!(r.marks.iter().all(|m| (r.page..r.page + 2).contains(&m.0)), "after {ahead} lines");
         }
     }
 
