@@ -12,6 +12,10 @@ pub struct Volume {
     pub block: u32,
     #[serde(default)]
     pub line: u32,
+    /// How many letters of the block come before the place. Lines fall
+    /// differently in another window, and letters do not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u32>,
     #[serde(default)]
     pub page: usize,
     #[serde(default)]
@@ -19,6 +23,10 @@ pub struct Volume {
     /// The address it came from, when that was not the library.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub from: String,
+    /// The words at the place where you left off, for the first screen to
+    /// show. Before you have begun, the words it begins with.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub words: String,
 }
 
 impl Volume {
@@ -46,10 +54,7 @@ pub struct Shelf {
 
 impl Shelf {
     pub fn load() -> Shelf {
-        std::fs::read(paths::shelf())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        paths::read_kept(&paths::shelf())
     }
 
     pub fn save(&self) {

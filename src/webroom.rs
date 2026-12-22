@@ -144,6 +144,12 @@ impl WebRoom {
         self.note = Some((s.to_string(), Instant::now()));
     }
 
+    /// The words at the top of the window, for the shelf to remember the
+    /// place by.
+    pub fn words(&self) -> String {
+        self.laid.as_ref().map_or(String::new(), |l| l.gist(self.top))
+    }
+
     /// A picture has come, or has not. Either way the page is set again.
     pub fn got_pic(&mut self, ix: usize, art: Option<(u32, u32, RgbaImage)>) {
         self.doc.arrived(ix, art);
@@ -435,19 +441,30 @@ impl WebRoom {
             right -= 3;
         }
         let room = (right - 2).max(4) as usize;
+        // A page leaf made has no address worth saying, so its keys stay.
+        let ours = self.doc.url.starts_with("leaf:");
         if let Some(what) = &self.opening {
             put(buf, 2, h - 1, &truncate(what, room), ink);
         } else if let Some((said, _)) = self.note.as_ref().filter(|(_, at)| at.elapsed() < NOTE) {
             put(buf, 2, h - 1, &truncate(said, room), ink);
         } else if let Some(link) = lit.and_then(|ix| laid.links.get(ix as usize)) {
             put(buf, 2, h - 1, &truncate(&link.shown, room), dim);
-        } else if self.hinted.elapsed() < HINT {
+        } else if ours || self.hinted.elapsed() < HINT {
             let mut x = 2;
-            let keys = [("space", "down"), ("tab", "links"), ("enter", "follow"), ("bksp", "back"), ("r", "another"), ("k", "keep"), ("q", "close")];
+            let mut keys = vec![("space", "down"), ("tab", "links"), ("enter", "follow"), ("bksp", "back"), ("r", "another"), ("k", "keep"), ("q", "close")];
+            if self.behind.is_empty() {
+                keys.retain(|k| k.0 != "bksp");
+            }
+            if ours {
+                keys.retain(|k| k.0 != "k");
+                keys.iter_mut().filter(|k| k.0 == "r").for_each(|k| k.1 = "somewhere else");
+            }
+            // The way out is the last to be left off.
+            let long = |keys: &[(&str, &str)]| keys.iter().map(|(k, d)| (width(k) + width(d)) as i32 + 4).sum::<i32>() - 3;
+            while keys.len() > 1 && 2 + long(&keys) > right {
+                keys.remove(keys.len() - 2);
+            }
             for (key, does) in keys {
-                if x + (width(key) + width(does)) as i32 + 1 > right {
-                    break;
-                }
                 x = put(buf, x, h - 1, key, ink);
                 x = put(buf, x + 1, h - 1, does, dim) + 3;
             }

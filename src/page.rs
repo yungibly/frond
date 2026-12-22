@@ -209,6 +209,21 @@ pub struct Laid {
 }
 
 impl Laid {
+    /// The first run of prose from some row down, or failing that from
+    /// the top: old pages are full of menus and counters, which say
+    /// nothing.
+    pub fn gist(&self, from: usize) -> String {
+        let lines = self.text();
+        let says = |l: &str| l.chars().filter(|c| c.is_alphabetic() || *c == ' ').count() * 10 >= l.chars().count() * 8;
+        let prose = |l: &String| l.trim().chars().count() >= 40 && !l.contains('▒') && says(l.trim());
+        // The page may be shorter than it was, now that its pictures are gone.
+        let from = from.min(lines.len());
+        let start = (from..lines.len()).chain(0..from).find(|&i| prose(&lines[i]));
+        let Some(start) = start else { return String::new() };
+        let run = lines[start..].iter().take_while(|l| !l.trim().is_empty() && !l.contains('▒')).take(12);
+        crate::book::short(&run.map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" "))
+    }
+
     /// The page as plain lines, for looking at how it was set.
     pub fn text(&self) -> Vec<String> {
         let line = |row: &Row| {
@@ -269,7 +284,7 @@ fn key(el: &ElementRef) -> usize {
     el.value() as *const Element as usize
 }
 
-fn esc(s: &str) -> String {
+pub fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
@@ -617,7 +632,12 @@ impl Cx<'_> {
         let shown: String = href.trim().chars().filter_map(web::plain).take(300).collect();
         let to = web::join(self.base, href);
         let ix = self.links.len().min(60_000) as u16;
-        self.links.push(Link { shown: to.clone().unwrap_or(shown), to });
+        let shown = match &to {
+            Some(to) if to.starts_with("leaf:") => "Opens the book at these words".to_string(),
+            Some(to) => to.clone(),
+            None => shown,
+        };
+        self.links.push(Link { shown, to });
         self.link_at.insert(at, ix);
         ix
     }

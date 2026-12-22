@@ -33,8 +33,48 @@ pub fn visits() -> PathBuf {
     home().join("visits")
 }
 
+pub fn day() -> PathBuf {
+    home().join("day")
+}
+
+pub fn lines() -> PathBuf {
+    home().join("lines.json")
+}
+
+/// Reads something kept as json. A file that cannot be made sense of is
+/// put to one side, so that nothing written afterwards takes its place.
+pub fn read_kept<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    let Ok(bytes) = std::fs::read(path) else { return T::default() };
+    serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        let aside = (0..100).map(|n| path.with_extension(format!("unread-{n}"))).find(|p| !p.exists());
+        if let Some(aside) = aside {
+            let _ = std::fs::rename(path, aside);
+        }
+        T::default()
+    })
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("part");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_put_aside_and_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("leaf-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lines.json");
+        assert!(read_kept::<Vec<u32>>(&path).is_empty());
+        write_atomic(&path, b"[1, 2]").unwrap();
+        assert_eq!(read_kept::<Vec<u32>>(&path), [1, 2]);
+        write_atomic(&path, b"[1, 2,]").unwrap();
+        assert!(read_kept::<Vec<u32>>(&path).is_empty());
+        assert_eq!(std::fs::read(dir.join("lines.unread-0")).unwrap(), b"[1, 2,]");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

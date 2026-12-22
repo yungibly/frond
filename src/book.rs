@@ -44,8 +44,86 @@ pub struct Block {
     pub fig: Option<Fig>,
 }
 
+impl Block {
+    pub fn text(&self) -> String {
+        block_text(self)
+    }
+
+    /// The same, with the lines of verse kept apart.
+    pub fn said(&self) -> String {
+        let lines: Vec<String> = self.lines.iter().map(|l| l.iter().map(|s| s.text.as_str()).collect()).collect();
+        lines.join("\n").replace('\u{a0}', " ")
+    }
+}
+
 pub struct Book {
     pub blocks: Vec<Block>,
+}
+
+/// Words with everything but their letters and figures taken away, so that
+/// the same words can be known again in another setting.
+pub fn bare(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// How many letters and figures those would leave.
+pub fn letters(s: &str) -> usize {
+    s.chars().filter(|c| c.is_alphanumeric()).map(|c| c.to_lowercase().count()).sum()
+}
+
+/// Where each sentence of some words begins and ends. A stop after a
+/// title or an initial is not the end of one, and a quotation mark that
+/// closes goes with what it closes.
+pub fn sentences(text: &str) -> Vec<std::ops::Range<usize>> {
+    const SHORT: [&str; 24] = [
+        "mr", "mrs", "ms", "dr", "st", "messrs", "capt", "col", "gen", "lt", "sir", "rev", "hon", "prof", "esq", "vol", "no",
+        "viz", "etc", "mme", "mlle", "jr", "sr", "lat",
+    ];
+    let mut out = Vec::new();
+    let mut from = 0;
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let (at, c) = chars[i];
+        i += 1;
+        if !matches!(c, '.' | '!' | '?' | '…') {
+            continue;
+        }
+        while i < chars.len() && matches!(chars[i].1, '.' | '!' | '?' | '…' | '”' | '’' | '"' | '\'' | ')') {
+            i += 1;
+        }
+        let end = chars.get(i).map_or(text.len(), |c| c.0);
+        let next = text[end..].trim_start().chars().next();
+        if end < text.len() && !text[end..].starts_with(char::is_whitespace) || next.is_some_and(char::is_lowercase) {
+            continue;
+        }
+        let word = text[..at].rsplit(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase();
+        if c == '.' && next.is_some() && (SHORT.contains(&word.as_str()) || word.chars().count() == 1 && word != "i") {
+            continue;
+        }
+        out.push(from..end);
+        from = end + (text[end..].len() - text[end..].trim_start().len());
+    }
+    if from < text.len() {
+        out.push(from..text.len());
+    }
+    out
+}
+
+/// What a book's file says it is: its title, and its author as a library
+/// would file them.
+pub fn card(src: &str) -> Option<(String, String)> {
+    let head = src.get(..src.len().min(200_000)).or_else(|| (0..4).find_map(|k| src.get(..200_000 - k)))?;
+    let said = |name: &str| {
+        let doc = &head[head.find(&format!("<meta name=\"{name}\""))?..];
+        let tag = &doc[..doc.find('>')?];
+        let text = tag.split("content=\"").nth(1)?.split('"').next()?;
+        // Where a title runs on to another line it was marked up twice.
+        let text = text.replace("&amp;#10;", ": ").replace("&amp;#13;", " ");
+        let plain = Html::parse_fragment(&text).root_element().text().collect::<String>();
+        Some(plain.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty())
+    };
+    Some((said("dc.title")?, said("dc.creator").unwrap_or_default()))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -244,6 +322,28 @@ fn count_rows(el: ElementRef, rows: &mut usize, linked: &mut usize) {
         } else {
             count_rows(ce, rows, linked);
         }
+    }
+}
+
+/// Whether a paragraph is the book speaking, and not a printer's notice,
+/// an editor's bracket, or the list of what a chapter holds that old
+/// books set at its head: "First view of Japan—A mountain inn—Fleas".
+fn speech(s: &str) -> bool {
+    let (letters, loud) = s.chars().filter(|c| c.is_alphabetic()).fold((0, 0), |(n, up), c| (n + 1, up + usize::from(c.is_uppercase())));
+    let low = s.to_lowercase();
+    let long = s.chars().count();
+    let dashes = s.matches('—').count() + s.matches("--").count();
+    let listed = dashes >= 3 && dashes * 60 > long;
+    let notice = ["transcriber", "gutenberg", "archive.org", "copyright", "first published", "all rights reserved"].iter().any(|k| low.contains(k));
+    letters > 0 && loud * 3 < letters && !s.trim_start().starts_with('[') && !listed && !notice
+}
+
+/// No more words than the first screen could ever show.
+pub fn short(s: &str) -> String {
+    let s = s.replace('\u{a0}', " ");
+    match s.char_indices().nth(700) {
+        Some((i, _)) => s[..i].rsplit_once(' ').map_or(&s[..i], |(a, _)| a).to_string(),
+        None => s.trim().to_string(),
     }
 }
 
@@ -834,6 +934,39 @@ fn polish(line: &mut Vec<Span>) {
 }
 
 impl Book {
+    /// The first words of the book proper, past its title page and
+    /// whatever was written about it by others.
+    pub fn opening(&self) -> String {
+        const FRONT: [&str; 14] = [
+            "preface", "introduct", "contents", "illustrations", "note", "transcriber", "foreword", "dedicat",
+            "advertisement", "to the reader", "biograph", "copyright", "by the same", "editor",
+        ];
+        const FIRST: [&str; 13] = [
+            "chapter", "letter", "book", "part", "canto", "stave", "volume", "prologue", "prelude", "act ", "i.", "1.",
+            "first",
+        ];
+        let name = |b: &Block| b.text().trim().to_lowercase();
+        let heads = |k: &Kind| matches!(k, Kind::Heading(_));
+        // Where a stretch under a heading begins to speak.
+        let speaks = |from: usize, least: usize| {
+            let rest = self.blocks[from..].iter().take_while(|b| !heads(&b.kind)).take(12);
+            let mut rest = rest.filter(|b| matches!(b.kind, Kind::Para { .. } | Kind::Lines));
+            rest.find(|b| b.text().chars().count() >= least && speech(&b.text()))
+        };
+        let after = |i: usize, least: usize| speaks(i + 1, least);
+        let at = |want: &dyn Fn(&str) -> bool, least: usize| {
+            let named = self.blocks.iter().enumerate().filter(|(_, b)| heads(&b.kind));
+            named.filter(|(_, b)| want(&name(b))).find_map(|(i, _)| after(i, least))
+        };
+        let first = |s: &str| s == "i" || s == "1" || FIRST.iter().any(|k| s.starts_with(k));
+        let front = |s: &str| FRONT.iter().any(|k| s.contains(k));
+        let found = at(&first, 40)
+            .or_else(|| at(&|s| !front(s), 120))
+            .or_else(|| self.blocks.iter().find(|b| matches!(b.kind, Kind::Para { .. }) && b.text().chars().count() >= 120 && speech(&b.text())));
+        let Some(b) = found else { return String::new() };
+        short(&b.said())
+    }
+
     pub fn open(path: &std::path::Path) -> Result<Book, String> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&bytes);
@@ -919,5 +1052,46 @@ impl Book {
         }
         finish(&mut para, blanks_before, &mut blocks);
         Book { blocks }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_book_begins_where_its_story_does() {
+        let html = "<h1>Moby-Dick</h1><h2>Introduction</h2><p>This celebrated work was first published in London, and has \
+            been admired by a great many learned persons ever since that day, as the editor will show.</p>\
+            <h2>CHAPTER 1. Loomings.</h2><p>Call me Ishmael. Some years ago, never mind how long precisely.</p>";
+        assert_eq!(Book::from_html(html).opening(), "Call me Ishmael. Some years ago, never mind how long precisely.");
+    }
+
+    #[test]
+    fn sentences_are_told_apart() {
+        let text = "Mr. Pepys went up. “Is it so?” said he. “It is!” Then to bed at 10.30, with J. Evelyn";
+        let all: Vec<&str> = sentences(text).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(all, ["Mr. Pepys went up.", "“Is it so?” said he.", "“It is!”", "Then to bed at 10.30, with J. Evelyn"]);
+        assert!(sentences("").is_empty());
+    }
+
+    #[test]
+    fn a_poem_keeps_its_lines() {
+        let html = "<h2>Canto I</h2><p>In the midway of this our mortal life,<br>I found me in a gloomy wood, astray</p>";
+        assert_eq!(Book::from_html(html).opening().lines().count(), 2);
+    }
+
+    #[test]
+    fn a_file_says_what_it_is() {
+        let html = "<head><meta name=\"dc.title\" content=\"Scott&#39;s Last\n Expedition\">\
+            <meta name=\"dc.creator\" content=\"Scott, Robert Falcon, 1868-1912\"></head>";
+        let (title, author) = card(html).unwrap();
+        assert_eq!((title.as_str(), author.as_str()), ("Scott's Last Expedition", "Scott, Robert Falcon, 1868-1912"));
+        assert_eq!(card("<p>nothing</p>"), None);
+    }
+
+    #[test]
+    fn the_same_words_are_known_in_another_setting() {
+        assert_eq!(bare("“Up, and to the Office—”"), bare("Up and to the office"));
     }
 }

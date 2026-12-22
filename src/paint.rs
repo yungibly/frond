@@ -164,6 +164,46 @@ pub fn rule(buf: &mut Buffer, x: i32, y: i32, w: i32) {
     put(buf, x, y + 1, &"▔".repeat(n), Style::new().fg(col(p.gleam)).bg(col(p.paper)));
 }
 
+/// A colour part of the way from one to another.
+pub fn blend(a: Rgb, b: Rgb, part: f32) -> Rgb {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * part.clamp(0.0, 1.0)).round() as u8;
+    (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
+}
+
+/// Sets a few lines of words, no wider than `measure` and no more than
+/// `most`. A line break in the words is kept. When there are more words
+/// than room they trail off.
+pub fn set(words: &str, measure: usize, most: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in words.lines() {
+        let mut cur = String::new();
+        for w in line.split_whitespace() {
+            if !cur.is_empty() && width(&cur) + 1 + width(w) > measure {
+                out.push(std::mem::take(&mut cur));
+            }
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(w);
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    if out.len() > most {
+        out.truncate(most);
+        if let Some(last) = out.last_mut() {
+            while width(last) + 1 > measure || !last.ends_with(char::is_alphanumeric) {
+                if last.pop().is_none() {
+                    break;
+                }
+            }
+            last.push('…');
+        }
+    }
+    out
+}
+
 pub fn put_centered(buf: &mut Buffer, x0: i32, w: i32, y: i32, s: &str, style: Style) {
     put(buf, x0 + (w - width(s) as i32) / 2, y, s, style);
 }
@@ -184,4 +224,24 @@ pub fn truncate(s: &str, max: usize) -> String {
     }
     let trimmed = out.trim_end().to_string();
     format!("{trimmed}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_are_set_within_their_room() {
+        assert_eq!(set("one two three four", 9, 5), ["one two", "three", "four"]);
+        assert_eq!(set("a line\nand another", 20, 5), ["a line", "and another"]);
+        let short = set("one two, three four five six", 9, 2);
+        assert_eq!(short, ["one two,", "three…"]);
+        assert!(set("", 9, 3).is_empty());
+    }
+
+    #[test]
+    fn colours_meet_in_the_middle() {
+        assert_eq!(blend((0, 0, 0), (100, 200, 50), 0.5), (50, 100, 25));
+        assert_eq!(blend((0, 0, 0), (100, 200, 50), -3.0), (0, 0, 0));
+    }
 }
