@@ -178,7 +178,7 @@ mod tests {
     use super::*;
 
     /// Wants the real catalog, and says what each lead finds:
-    /// LEAF_HOME=... cargo test --release leads_find -- --ignored --nocapture
+    /// FROND_HOME=... cargo test --release leads_find -- --ignored --nocapture
     #[test]
     #[ignore]
     fn leads_find_enough() {

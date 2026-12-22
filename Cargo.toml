@@ -1,5 +1,5 @@
 [package]
-name = "leaf"
+name = "frond"
 version = "0.1.0"
 edition = "2024"
 description = "A terminal reader for old books."

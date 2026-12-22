@@ -119,7 +119,7 @@ pub struct Home {
     /// When the words began to come up.
     inked: Instant,
     pub confirm: bool,
-    /// How many times leaf has been opened, this time included.
+    /// How many times frond has been opened, this time included.
     pub visits: u64,
     /// When a key was last pressed here.
     pub stirred: Instant,
@@ -413,7 +413,7 @@ impl Home {
         let name = on(p.paper, p.rubric).add_modifier(Modifier::BOLD);
         if f.sky {
             let (far, _) = f.run();
-            let x = put(buf, tx, line - 1, "leaf", name);
+            let x = put(buf, tx, line - 1, "frond", name);
             put(buf, x + 3, line - 1, &count, on(p.paper, p.dim));
             let asleep = self.asleep();
             let at = self.cat.column(far);
@@ -436,7 +436,7 @@ impl Home {
             self.cat.draw(buf, far, y0, t, &mood);
             spots.push(Spot { x: at, y: y0, w: pet::W, h: pet::H, what: Touch::Cat });
         } else {
-            put(buf, tx, y0, "leaf", name);
+            put(buf, tx, y0, "frond", name);
             put(buf, right - width(&count) as i32, y0, &count, on(p.paper, p.dim));
         }
 

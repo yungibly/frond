@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 type Kept = (PathBuf, usize, usize, bool, Vec<u8>);
 
 /// Pictures, for terminals that can show them (the kitty graphics protocol).
-/// Everywhere else leaf shows the caption and carries on.
+/// Everywhere else frond shows the caption and carries on.
 pub struct Gfx {
     pub ok: bool,
     cache: RefCell<Vec<Kept>>,
@@ -83,9 +83,9 @@ impl Gfx {
         g
     }
 
-    /// Detection, unless LEAF_GRAPHICS says 1 or 0.
+    /// Detection, unless FROND_GRAPHICS says 1 or 0.
     pub fn start() -> Gfx {
-        match std::env::var("LEAF_GRAPHICS").as_deref() {
+        match std::env::var("FROND_GRAPHICS").as_deref() {
             Ok("1") => Gfx { ok: true, ..Gfx::none() },
             Ok("0") => Gfx::none(),
             _ => Gfx::detect(),

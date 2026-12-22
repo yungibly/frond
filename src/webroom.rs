@@ -491,8 +491,8 @@ impl WebRoom {
             right -= 3;
         }
         let room = (right - 2).max(4) as usize;
-        // A page leaf made has no address worth saying, so its keys stay.
-        let ours = self.doc.url.starts_with("leaf:");
+        // A page frond made has no address worth saying, so its keys stay.
+        let ours = self.doc.url.starts_with("frond:");
         if let Some(what) = &self.opening {
             let x = put(buf, 2, h - 1, &truncate(what, room), ink);
             if x + 18 <= right {
@@ -509,7 +509,7 @@ impl WebRoom {
             if self.behind.is_empty() {
                 keys.retain(|k| k.0 != "bksp");
             }
-            if ours && !self.doc.url.starts_with("leaf:day/") {
+            if ours && !self.doc.url.starts_with("frond:day/") {
                 keys.retain(|k| k.0 != "k");
                 keys.iter_mut().filter(|k| k.0 == "r").for_each(|k| k.1 = "somewhere else");
             }

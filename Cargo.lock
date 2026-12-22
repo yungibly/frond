@@ -592,6 +592,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "frond"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "csv",
+ "dirs",
+ "flate2",
+ "image",
+ "libc",
+ "ratatui",
+ "scraper",
+ "serde",
+ "serde_json",
+ "textwrap",
+ "unicode-width",
+ "ureq",
+ "zip",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -843,26 +863,6 @@ name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
-
-[[package]]
-name = "leaf"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "csv",
- "dirs",
- "flate2",
- "image",
- "libc",
- "ratatui",
- "scraper",
- "serde",
- "serde_json",
- "textwrap",
- "unicode-width",
- "ureq",
- "zip",
-]
 
 [[package]]
 name = "libc"

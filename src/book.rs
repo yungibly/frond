@@ -399,7 +399,7 @@ fn goes_on(b: &Block) -> bool {
 }
 
 /// A book's own table of contents points at pages that no longer exist.
-/// Leaf keeps its own, so the printed one is set aside.
+/// Frond keeps its own, so the printed one is set aside.
 fn drop_contents(blocks: &mut Vec<Block>) {
     let mut i = 0;
     while i < blocks.len() {

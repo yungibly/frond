@@ -212,7 +212,7 @@ impl Pic {
 }
 
 /// Where a link leads: as it is shown along the bottom, and as it is
-/// followed, when it leads anywhere leaf can go.
+/// followed, when it leads anywhere frond can go.
 pub struct Link {
     pub shown: String,
     pub to: Option<String>,
@@ -280,7 +280,7 @@ pub struct Doc {
     pub url: String,
     base: String,
     pub title: String,
-    /// Who made the thing a page is about, on the pages leaf sets itself.
+    /// Who made the thing a page is about, on the pages frond sets itself.
     pub by: Option<String>,
     /// The page as text, for keeping.
     pub source: String,
@@ -356,8 +356,8 @@ fn named(s: &str) -> Option<Rgb> {
     NAMES.split(' ').filter_map(|pair| pair.split_once(':')).find(|(n, _)| *n == s).and_then(|(_, h)| hex(h))
 }
 
-/// The inks a page may ask for that are leaf's own, and change with the
-/// lamp. One that asks for no others stays on leaf's paper.
+/// The inks a page may ask for that are frond's own, and change with the
+/// lamp. One that asks for no others stays on frond's paper.
 fn ours(s: &str) -> Option<Rgb> {
     match s {
         "rubric" => Some(pal().rubric),
@@ -566,7 +566,7 @@ impl Doc {
 
     /// A page that chose its colours is shown in them, with the web's own
     /// for whatever it left unsaid. One that chose none is shown on
-    /// leaf's paper.
+    /// frond's paper.
     pub fn tones(&self) -> Tones {
         let p = pal();
         if !self.own {
@@ -686,8 +686,8 @@ impl Cx<'_> {
         let to = web::join(self.base, href);
         let ix = self.links.len().min(60_000) as u16;
         let shown = match &to {
-            Some(to) if to.starts_with("leaf:poem?") => "Opens the whole poem".to_string(),
-            Some(to) if to.starts_with("leaf:") => "Opens the book at these words".to_string(),
+            Some(to) if to.starts_with("frond:poem?") => "Opens the whole poem".to_string(),
+            Some(to) if to.starts_with("frond:") => "Opens the book at these words".to_string(),
             Some(to) => to.clone(),
             None => shown,
         };
@@ -1593,7 +1593,7 @@ mod tests {
     fn a_word_that_changes_its_look_is_not_broken() {
         let page = "<html><body>they were accustomed to the <b>whale</b>-fishing, and <i>said</i> so</body></html>";
         for width in 20..60 {
-            let text = Doc::parse("leaf:x", page.to_string()).lay_out(width).text().join("\n");
+            let text = Doc::parse("frond:x", page.to_string()).lay_out(width).text().join("\n");
             assert!(text.contains("whale-fishing,"), "{width}: {text}");
             assert!(text.lines().all(|l| l.chars().count() <= width), "{width}: {text}");
         }
