@@ -148,10 +148,19 @@ struct Parser {
     heading: Option<u8>,
     stanza: u32,
     last_ws: bool,
+    /// A line of the file ended here after Chinese or Japanese, and what
+    /// comes next has yet to say whether that is a space.
+    owed: bool,
     /// Set while inside a figure: the pictures found so far.
     fig: Option<Vec<Fig>>,
     /// Set while reading a heading whose caption went to its picture.
     cap_skip: bool,
+}
+
+/// The characters of Chinese and Japanese, which are set without spaces
+/// between the words.
+pub fn unspaced(c: char) -> bool {
+    matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe6f}' | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}')
 }
 
 /// Decorated initials and printers' ornaments: not pictures to stop for.
@@ -355,6 +364,40 @@ fn block_text(b: &Block) -> String {
         .collect()
 }
 
+/// What a book calls its own table of contents, in one language or another.
+const CONTENTS: [&str; 22] = [
+    "contents",
+    "table of contents",
+    "the contents",
+    "list of illustrations",
+    "illustrations",
+    "table des matières",
+    "table des chapitres",
+    "inhalt",
+    "inhaltsverzeichnis",
+    "sisällys",
+    "sisältö",
+    "sisällysluettelo",
+    "inhoud",
+    "indice",
+    "índice",
+    "tartalom",
+    "innehåll",
+    "indhold",
+    "innhold",
+    "enhavo",
+    "содержание",
+    "περιεχομενα",
+];
+
+/// Whether lines are somebody's sentences, going on from one to the next.
+/// In a list every line is a name by itself.
+fn goes_on(b: &Block) -> bool {
+    let lines: Vec<String> = b.lines.iter().map(|l| l.iter().map(|s| s.text.as_str()).collect::<String>()).collect();
+    let on = |w: &&[String]| w[0].trim_end().ends_with(',') || w[1].trim_start().starts_with(char::is_lowercase);
+    lines.len() >= 4 && lines.windows(2).filter(on).count() * 4 >= lines.len()
+}
+
 /// A book's own table of contents points at pages that no longer exist.
 /// Leaf keeps its own, so the printed one is set aside.
 fn drop_contents(blocks: &mut Vec<Block>) {
@@ -366,16 +409,14 @@ fn drop_contents(blocks: &mut Vec<Block>) {
                 .chars()
                 .filter(|c| c.is_alphabetic() || *c == ' ')
                 .collect();
-            if matches!(
-                name.trim(),
-                "contents" | "table of contents" | "the contents" | "list of illustrations" | "illustrations"
-            ) {
+            if CONTENTS.contains(&name.trim()) {
                 let mut j = i + 1;
                 let mut prose = false;
                 while j < blocks.len() {
                     match blocks[j].kind {
                         Kind::Heading(l) if l <= level => break,
                         Kind::Para { .. } if block_text(&blocks[j]).len() >= 300 => prose = true,
+                        Kind::Lines if goes_on(&blocks[j]) => prose = true,
                         _ => {}
                     }
                     j += 1;
@@ -427,19 +468,40 @@ impl Parser {
         }
         let st = if self.heading.is_some() { St::default() } else { inh.st };
         let line = self.cur.last_mut().unwrap();
+        if std::mem::take(&mut self.owed)
+            && !unspaced(ch)
+            && let Some(sp) = line.last_mut()
+        {
+            sp.text.push(' ');
+        }
         match line.last_mut() {
             Some(sp) if sp.st == st => sp.text.push(ch),
             _ => line.push(Span { text: ch.to_string(), st }),
         }
     }
 
+    /// True when the white space that `rest` begins with is only where a
+    /// line of the file ends in the middle of Chinese or Japanese. It would
+    /// be the space between two words in any language that has them. When
+    /// `rest` has no more to say, the next letter settles it.
+    fn runs_on(&mut self, rest: &str) -> bool {
+        let next = rest.trim_start();
+        let gap = &rest[..rest.len() - next.len()];
+        let last = self.cur.last().and_then(|l| l.last()).and_then(|s| s.text.chars().next_back());
+        let ended = gap.contains('\n') && !gap.contains('\u{3000}') && last.is_some_and(unspaced);
+        self.owed = ended && next.is_empty();
+        ended && next.chars().next().is_none_or(unspaced)
+    }
+
     fn text(&mut self, s: &str, inh: Inh) {
-        for ch in s.chars() {
+        for (i, ch) in s.char_indices() {
             if ch.is_whitespace() && ch != '\u{a0}' {
                 if self.last_ws || !self.has_content {
                     continue;
                 }
-                self.push_char(' ', inh);
+                if !self.runs_on(&s[i..]) {
+                    self.push_char(' ', inh);
+                }
                 self.last_ws = true;
             } else {
                 if inh.upper {
@@ -460,6 +522,7 @@ impl Parser {
         }
         self.cur.push(Vec::new());
         self.last_ws = true;
+        self.owed = false;
     }
 
     fn flush(&mut self) {
@@ -467,6 +530,7 @@ impl Parser {
         let had = self.has_content;
         self.has_content = false;
         self.last_ws = true;
+        self.owed = false;
         if !had {
             return;
         }
@@ -559,6 +623,9 @@ impl Parser {
             name,
             "head" | "script" | "style" | "title" | "nav" | "svg" | "map" | "noscript" | "iframe"
                 | "form" | "button" | "audio" | "video" | "object"
+                // How to say a Japanese word, printed small beside it. In
+                // the line itself it would be the same word twice.
+                | "rt" | "rp"
         ) {
             return;
         }
@@ -1073,6 +1140,27 @@ mod tests {
         let all: Vec<&str> = sentences(text).into_iter().map(|r| &text[r]).collect();
         assert_eq!(all, ["Mr. Pepys went up.", "“Is it so?” said he.", "“It is!”", "Then to bed at 10.30, with J. Evelyn"]);
         assert!(sentences("").is_empty());
+    }
+
+    /// Every line of a book, one after another.
+    fn told(html: &str) -> String {
+        Book::from_html(html).blocks.iter().map(block_text).collect::<Vec<_>>().join("|")
+    }
+
+    #[test]
+    fn a_list_of_chapters_goes_and_what_is_written_under_it_stays() {
+        let list = "<h2>INDHOLD</h2><p>Marie<br>Vise<br>Huset ved Havet<br>Mor<br>Den store By</p><h2>MARIE</h2><p>Det var.</p>";
+        assert!(!told(list).contains("Huset"));
+        let poem = "<h2>INDHOLD</h2><p>Solen har svigtet mig,<br>Lyset er stængt,<br>Polarnattens Mørke<br>paa Jorden sænkt.</p><h2>MARIE</h2><p>Det var.</p>";
+        assert!(told(poem).contains("Polarnattens"));
+    }
+
+    #[test]
+    fn the_end_of_a_line_is_no_space_in_japanese() {
+        assert_eq!(told("<p>門の下で\n<ruby>待<rt>ま</rt></ruby>つて\nゐた。</p>"), "門の下で待つてゐた。");
+        assert_eq!(told("<p>門の下で\n<i>Rashomon</i>\nを待つ</p>"), "門の下で Rashomon を待つ");
+        assert_eq!(told("<p>the gate\n<i>at</i>\nKyoto</p>"), "the gate at Kyoto");
+        assert_eq!(told("<p>門\n</p><p>Kyoto</p>"), "門|Kyoto");
     }
 
     #[test]

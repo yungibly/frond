@@ -1,4 +1,5 @@
 use crate::catalog::Catalog;
+use crate::leads::Leads;
 use crate::paint::*;
 use crate::pet;
 use crate::shelf::Shelf;
@@ -25,7 +26,11 @@ pub struct CatRoom {
     pub results: Vec<usize>,
     pub sel: usize,
     pub busy: Option<Busy>,
+    /// A newer catalog has been sent for while this one is in use.
+    pub renewing: bool,
     pub note: Option<String>,
+    /// What there is to go on before anything is typed.
+    leads: Leads,
     /// When a key was last pressed here.
     pub glanced: Option<Instant>,
     /// What was drawn where, for the mouse.
@@ -51,7 +56,9 @@ impl CatRoom {
             results: Vec::new(),
             sel: 0,
             busy: None,
+            renewing: false,
             note: None,
+            leads: Leads::new(),
             glanced: None,
             spots: RefCell::new(Vec::new()),
         }
@@ -62,9 +69,59 @@ impl CatRoom {
         touch(&self.spots.borrow(), col, row)
     }
 
+    /// Someone has walked in. There are other things to go on each time.
+    pub fn arrive(&mut self) {
+        self.note = None;
+        self.leads.deal();
+        if self.blank() {
+            self.sel = 0;
+        }
+    }
+
     pub fn research(&mut self, cat: Option<&Catalog>) {
         self.results = cat.map(|c| c.search(&self.query, 300)).unwrap_or_default();
         self.sel = 0;
+    }
+
+    /// Goes over to a newer catalog, with the same thing typed and the
+    /// same book chosen, though there may be others ahead of it now.
+    pub fn renew(&mut self, old: Option<&Catalog>, new: &Catalog) {
+        let sel = self.sel;
+        let chosen = old.and_then(|c| self.results.get(sel).map(|&i| c.cards[i].id));
+        self.research(Some(new));
+        self.leads.recount();
+        let still = self.results.iter().position(|&i| Some(new.cards[i].id) == chosen);
+        self.sel = still.unwrap_or(if self.blank() { sel } else { sel.min(self.results.len().saturating_sub(1)) });
+    }
+
+    /// Nothing is typed.
+    fn blank(&self) -> bool {
+        self.query.trim().is_empty()
+    }
+
+    /// How many things there are to choose between, books or leads, on a
+    /// screen this tall.
+    pub fn choices(&self, h: u16) -> usize {
+        if self.blank() { self.leads.hand.len().min(Self::per_page(h)) } else { self.results.len() }
+    }
+
+    /// Follows up the lead that is chosen, if leads are what is showing,
+    /// by typing it in.
+    pub fn follow(&mut self, cat: Option<&Catalog>, h: u16) -> bool {
+        let at = self.sel.min(self.choices(h).saturating_sub(1));
+        let Some(lead) = self.leads.hand.get(at).filter(|_| self.blank()) else { return false };
+        self.query = lead.words.to_string();
+        self.research(cat);
+        true
+    }
+
+    /// Lets a moment pass: another lead or two is looked into, and the
+    /// rest left for the next, so that a key never has to wait for them.
+    pub fn tick(&mut self, cat: Option<&Catalog>) {
+        let began = Instant::now();
+        if let Some(c) = cat.filter(|_| self.blank()) {
+            while self.leads.count(c) && began.elapsed() < Duration::from_millis(8) {}
+        }
     }
 
     fn top(h: i32) -> i32 {
@@ -114,14 +171,25 @@ impl CatRoom {
                 Some(_) => [-1, 0, 1, 0][(t * 3.0) as usize % 4],
                 None => -i32::from(typing),
             };
-            let lost = self.busy.is_none() && cat.is_some() && self.results.is_empty() && !self.query.trim().is_empty();
+            let lost = self.busy.is_none() && cat.is_some() && self.results.is_empty() && !self.blank();
             pet::head(buf, edge - 16, (y0 - 1) * 2, t, side, lost, (DIM, BG));
         }
 
         let x = put(buf, tx, y0 + 3, "Find: ", dim);
         let x = put(buf, x, y0 + 3, &self.query, amber);
-        if self.busy.is_none() && cat.is_some() && (t * 1.8) as i32 % 2 == 0 {
-            put(buf, x, y0 + 3, "█", amber);
+        if self.busy.is_none() && cat.is_some() {
+            if self.query.is_empty() {
+                const HINTS: [&str; 3] = [
+                    "a title, author, subject or language, or one of these",
+                    "a title, author, subject or language",
+                    "a title or an author",
+                ];
+                let hint = HINTS.iter().find(|s| x + 2 + width(s) as i32 <= right).unwrap_or(&"");
+                put(buf, x + 2, y0 + 3, hint, faint);
+            }
+            if (t * 1.8) as i32 % 2 == 0 {
+                put(buf, x, y0 + 3, "█", amber);
+            }
         }
         if !self.results.is_empty() {
             let s = if self.results.len() >= 300 { "300+ found".to_string() } else { format!("{} found", self.results.len()) };
@@ -130,14 +198,27 @@ impl CatRoom {
 
         let top = Self::top(h);
         let per = Self::per_page(area.height);
-        if let Some(c) = cat {
+        let inv = Style::new().fg(col(BG)).bg(col(AMBER)).add_modifier(Modifier::BOLD);
+        if cat.is_some() && self.blank() {
+            let shown = self.choices(area.height);
+            let apart = if top + shown as i32 * 3 <= h - 5 { 3 } else { 2 };
+            for (i, lead) in self.leads.hand.iter().take(shown).enumerate() {
+                let y = top + i as i32 * apart;
+                let here = i == self.sel.min(shown - 1);
+                if here {
+                    fill(buf, x0, y, cw, 1, AMBER);
+                }
+                put(buf, tx, y, lead.words, if here { inv } else { amber });
+                if let Some(n) = lead.found {
+                    let s = if n >= 300 { "300+ books".to_string() } else { format!("{n} books") };
+                    put(buf, right - width(&s) as i32, y, &s, if here { inv } else { faint });
+                }
+                put(buf, tx + 3, y + 1, &truncate(&lead.such_as, inner - 3), if here { amber } else { dim });
+                spots.push(Spot { x: x0, y, w: cw, h: 2, what: Touch::Row(i) });
+            }
+        } else if let Some(c) = cat {
             if self.results.is_empty() {
-                let msg = if self.query.trim().is_empty() {
-                    "Type a title, author, or subject."
-                } else {
-                    "Nothing found."
-                };
-                put(buf, tx, top, msg, dim);
+                put(buf, tx, top, "Nothing found.", dim);
             }
             let start = self.sel / per * per;
             for (row, ri) in (start..self.results.len().min(start + per)).enumerate() {
@@ -147,7 +228,6 @@ impl CatRoom {
                 let num = format!("{:>3}. ", ri + 1);
                 let title = truncate(&card.title, inner.saturating_sub(width(&num)));
                 if here {
-                    let inv = Style::new().fg(col(BG)).bg(col(AMBER)).add_modifier(Modifier::BOLD);
                     fill(buf, x0, y, cw, 1, AMBER);
                     let x = put(buf, tx, y, &num, inv);
                     put(buf, x, y, &title, inv);
@@ -155,14 +235,15 @@ impl CatRoom {
                     let x = put(buf, tx, y, &num, faint);
                     put(buf, x, y, &title, amber);
                 }
-                let on_shelf = shelf.find(card.id).is_some();
-                let tag = if on_shelf { "on shelf" } else { "" };
+                let tag = match (card.foreign(), shelf.find(card.id).is_some()) {
+                    (tongue, false) => tongue.to_string(),
+                    ("", true) => "on shelf".to_string(),
+                    (tongue, true) => format!("{tongue}, on shelf"),
+                };
                 let who = if card.authors.is_empty() { "(no author listed)" } else { card.authors.as_str() };
-                let who = truncate(who, inner.saturating_sub(7 + width(tag)));
+                let who = truncate(who, inner.saturating_sub(7 + width(&tag)));
                 put(buf, tx + 5, y + 1, &who, if here { amber } else { dim });
-                if on_shelf {
-                    put(buf, right - width(tag) as i32, y + 1, tag, faint);
-                }
+                put(buf, right - width(&tag) as i32, y + 1, &tag, faint);
                 spots.push(Spot { x: x0, y, w: cw, h: 2, what: Touch::Row(ri) });
             }
         }
@@ -190,20 +271,63 @@ impl CatRoom {
         put(buf, tx, h - 5, &truncate(&status, inner), if loud { amber } else { dim });
 
         put(buf, x0, h - 3, &rule, faint);
-        let keys: &[(&str, &str, Option<KeyCode>)] = if cat.is_none() {
-            &[("esc", "back", Some(KeyCode::Esc))]
-        } else {
-            &[("enter", "open", Some(KeyCode::Enter)), ("↑↓", "browse", None), ("esc", "back", Some(KeyCode::Esc))]
-        };
+        let enter = ("enter", if self.blank() { "find" } else { "open" }, Some(KeyCode::Enter));
+        let back = ("esc", "back", Some(KeyCode::Esc));
+        let keys = if cat.is_none() { vec![back] } else { vec![enter, ("↑↓", "browse", None), back] };
         let mut x = tx;
         for (k, d, key) in keys {
             let from = x;
             x = put(buf, x, h - 2, k, amber);
             x = put(buf, x + 1, h - 2, d, dim);
             if let Some(key) = key {
-                spots.push(Spot { x: from, y: h - 2, w: x - from, h: 1, what: Touch::Key(*key) });
+                spots.push(Spot { x: from, y: h - 2, w: x - from, h: 1, what: Touch::Key(key) });
             }
             x += 4;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog(titles: &[(u32, &str)]) -> Catalog {
+        let lines: Vec<String> = titles.iter().map(|(id, t)| format!("{id}\t{t}\t\t\t\t\ten")).collect();
+        Catalog::read(&lines.join("\n")).unwrap()
+    }
+
+    #[test]
+    fn a_newer_catalog_changes_nothing_under_your_hand() {
+        let old = catalog(&[(1, "Bees"), (2, "Bees and Wasps"), (3, "Bees of the World")]);
+        let new = catalog(&[(9, "Bees Too"), (3, "Bees of the World"), (2, "Bees and Wasps"), (1, "Bees")]);
+        let mut room = CatRoom::new();
+        room.arrive();
+        room.query = "bees".into();
+        room.research(Some(&old));
+        room.sel = 1;
+        room.renew(Some(&old), &new);
+        assert_eq!(room.query, "bees");
+        assert_eq!(room.results.len(), 4);
+        assert_eq!(new.cards[room.results[room.sel]].id, 2);
+        // The book that was chosen may not be there any more.
+        room.renew(Some(&new), &catalog(&[(1, "Bees")]));
+        assert_eq!(room.sel, 0);
+    }
+
+    #[test]
+    fn a_lead_types_itself_in_and_comes_back_when_that_is_cleared() {
+        let cat = catalog(&[(1, "Bees")]);
+        let mut room = CatRoom::new();
+        room.arrive();
+        assert_eq!((room.choices(20), room.choices(24), room.choices(50)), (4, 6, 8));
+        room.sel = 2;
+        let words = room.leads.hand[2].words;
+        assert!(room.follow(Some(&cat), 24));
+        assert_eq!((room.query.as_str(), room.sel), (words, 0));
+        // Now that something is typed, enter opens a book instead.
+        assert!(!room.follow(Some(&cat), 24));
+        room.query.clear();
+        room.research(Some(&cat));
+        assert_eq!(room.choices(24), 6);
     }
 }

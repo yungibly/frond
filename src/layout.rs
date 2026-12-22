@@ -1,4 +1,4 @@
-use crate::book::{Block, Book, Fig, Kind, Span, St};
+use crate::book::{Block, Book, Fig, Kind, Span, St, unspaced};
 use std::collections::VecDeque;
 use crate::paint::width;
 use textwrap::core::Fragment;
@@ -124,12 +124,22 @@ fn push_seg(segs: &mut Vec<(String, St)>, t: &str, st: St) {
     }
 }
 
+/// Chinese and Japanese may break between any two characters, but no line
+/// of them begins with a stop or a closing mark, or ends with an opening
+/// one.
+fn parts(before: char, after: char) -> bool {
+    const NEVER_LAST: &str = "（［｛〔〈《「『【〖〘〝“‘([{";
+    const NEVER_FIRST: &str = "、。，．・：；？！﹔﹐﹑﹖﹗）］｝〕〉》」』】〗〙〟”’)]}…‥—～ー々〻ゝゞヽヾぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ,.:;?!";
+    (unspaced(before) || unspaced(after)) && !NEVER_LAST.contains(before) && !NEVER_FIRST.contains(after)
+}
+
 /// Words, with the places a line may break: at spaces, after a dash, after
 /// the hyphen of a compound.
 fn fragments(spans: &[Span], max: usize) -> Vec<Frag> {
     let mut out: Vec<Frag> = Vec::new();
     let mut cur = Frag::default();
     let mut may_break = false;
+    let mut before: Option<char> = None;
     for sp in spans {
         for ch in sp.text.chars() {
             if ch == ' ' {
@@ -140,13 +150,16 @@ fn fragments(spans: &[Span], max: usize) -> Vec<Frag> {
                     last.sp = 1;
                 }
                 may_break = false;
+                before = None;
                 continue;
             }
             let shown = if ch == '\u{a0}' { ' ' } else { ch };
             let cw = shown.width().unwrap_or(0);
-            if (may_break && ch.is_alphanumeric() && cur.w >= 2) || (cur.w + cw > max && cur.w > 0) {
+            let apart = before.is_some_and(|b| parts(b, ch));
+            if apart || (may_break && ch.is_alphanumeric() && cur.w >= 2) || (cur.w + cw > max && cur.w > 0) {
                 out.push(std::mem::take(&mut cur));
             }
+            before = Some(ch);
             may_break = matches!(ch, '—' | '-' | '–' | '/');
             let mut b = [0u8; 4];
             push_seg(&mut cur.pieces, shown.encode_utf8(&mut b), sp.st);
@@ -628,4 +641,46 @@ pub fn lay_out(book: &Book, measure: usize, text_h: usize, loose: bool, fit: Fit
         p.pages.push(Page { lines: Vec::new(), opener: true, images: Vec::new() });
     }
     Laid { pages: p.pages, toc }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(html: &str, measure: usize) -> Vec<String> {
+        let laid = lay_out(&Book::from_html(html), measure, 40, false, &|_, _, _| None, None);
+        let shown = |l: &Line| l.segs.iter().map(|s| s.0.as_str()).collect::<String>().trim().to_string();
+        laid.pages.iter().flat_map(|p| p.lines.iter().flatten().map(shown)).filter(|l| !l.is_empty()).collect()
+    }
+
+    #[test]
+    fn chinese_breaks_between_characters_but_not_before_a_stop() {
+        let text = "天下大勢分久必合。合久必分「周末七國」分爭并入於秦。".repeat(4);
+        let got = lines(&format!("<p>{text}</p>"), 20);
+        assert_eq!(got.concat(), text);
+        assert!(got.len() >= 10);
+        for l in &got {
+            assert!(width(l) <= 20, "{l}");
+            assert!(!l.starts_with(['。', '」']) && !l.ends_with('「'), "{l}");
+        }
+        // All but the last are as good as full.
+        assert!(got[1..got.len() - 1].iter().all(|l| width(l) >= 14), "{got:?}");
+    }
+
+    #[test]
+    fn a_line_end_is_a_space_only_where_words_have_them() {
+        assert_eq!(lines("<p>雨が\n降る。</p><p>Rain\nfalls.</p>", 40), ["雨が降る。", "Rain falls."]);
+    }
+
+    #[test]
+    fn a_word_is_not_said_twice() {
+        let got = lines("<p><ruby>門<rp>(</rp><rt>もん</rt><rp>)</rp></ruby>の下</p>", 40);
+        assert_eq!(got, ["門の下"]);
+    }
+
+    #[test]
+    fn a_printed_contents_goes_in_any_language() {
+        let html = "<h2>SISÄLLYS.</h2><p>Tulukset.</p><p>Paha poika.</p><h2>Tulukset</h2><p>Sotamies tuli marssien maantietä.</p>";
+        assert_eq!(lines(html, 60).len(), 2);
+    }
 }

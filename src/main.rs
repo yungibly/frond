@@ -7,6 +7,7 @@ mod finds;
 mod gfx;
 mod home;
 mod layout;
+mod leads;
 mod lines;
 mod net;
 mod page;
@@ -52,7 +53,7 @@ enum Room {
 }
 
 enum Done {
-    Catalog(Result<(), String>),
+    Catalog(Result<Catalog, String>),
     Book(u32, Result<String, String>),
     Pictures(u32, Result<String, String>),
     /// A book sent for to be opened at certain words, and which asking it
@@ -917,24 +918,29 @@ impl App {
     fn enter_catalog(&mut self) {
         (self.home.seeking, self.waiting) = (None, None);
         self.room = Room::Catalog;
-        self.cat.note = None;
-        if self.catalog.is_some() || self.cat.busy.is_some() {
+        self.cat.arrive();
+        if self.cat.busy.is_some() || self.cat.renewing {
             return;
         }
-        if Catalog::exists() {
-            match Catalog::load() {
-                Ok(c) => {
-                    self.catalog = Some(c);
-                    self.cat.research(self.catalog.as_ref());
-                    return;
-                }
-                Err(_) => {}
-            }
+        if self.catalog.is_none() && Catalog::exists() {
+            self.catalog = Catalog::load().ok();
+            self.cat.research(self.catalog.as_ref());
         }
-        self.cat.busy = Some(Busy::Catalog);
+        // An old copy goes on being used while a newer one is on its way.
+        let send_for: fn() -> Result<Catalog, String> = match &self.catalog {
+            Some(c) if !c.stale() => return,
+            Some(_) => {
+                self.cat.renewing = true;
+                Catalog::renew
+            }
+            None => {
+                self.cat.busy = Some(Busy::Catalog);
+                Catalog::fetch
+            }
+        };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Done::Catalog(Catalog::fetch()));
+            let _ = tx.send(Done::Catalog(send_for()));
         });
     }
 
@@ -943,6 +949,9 @@ impl App {
             self.enter_catalog();
             return;
         };
+        if self.cat.follow(Some(cat), self.size.1) {
+            return;
+        }
         let Some(&ci) = self.cat.results.get(self.cat.sel) else { return };
         let id = cat.cards[ci].id;
         if let Some(i) = self.shelf.find(id) {
@@ -974,12 +983,17 @@ impl App {
                 }
             }
             Done::Catalog(res) => {
-                self.cat.busy = None;
-                match res.and_then(|_| Catalog::load()) {
+                let renewing = std::mem::take(&mut self.cat.renewing);
+                if !renewing {
+                    self.cat.busy = None;
+                }
+                match res {
                     Ok(c) => {
+                        self.cat.renew(self.catalog.as_ref(), &c);
                         self.catalog = Some(c);
-                        self.cat.research(self.catalog.as_ref());
                     }
+                    // Nobody knew it was on its way, so nobody is told.
+                    Err(_) if renewing => {}
                     Err(_) => {
                         self.cat.note = Some("Couldn't download the catalog. Press enter to try again.".into());
                     }
@@ -1222,8 +1236,9 @@ impl App {
         }
         self.cat.note = None;
         self.cat.glanced = Some(Instant::now());
-        let n = self.cat.results.len();
+        let n = self.cat.choices(self.size.1);
         let per = CatRoom::per_page(self.size.1);
+        self.cat.sel = self.cat.sel.min(n.saturating_sub(1));
         match k.code {
             KeyCode::Enter => self.request(),
             KeyCode::Up => self.cat.sel = self.cat.sel.saturating_sub(1),
@@ -1279,6 +1294,9 @@ fn run(term: &mut DefaultTerminal, gfx: Gfx, first: Option<String>) -> io::Resul
         }
         if app.room == Room::Home {
             app.home.tick(sz.width, sz.height);
+        }
+        if app.room == Room::Catalog {
+            app.cat.tick(app.catalog.as_ref());
         }
         if let Some(r) = app.reader.as_mut() {
             r.resize(sz.width, sz.height, &app.gfx, &app.prefs);
