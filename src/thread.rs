@@ -78,15 +78,15 @@ pub struct Errand {
     pub words: String,
 }
 
-/// The address of some words in a book, which leaf alone can follow.
+/// The address of some words in a book, which frond alone can follow.
 pub fn place(book: u32, block: Option<u32>, words: &str) -> String {
     let block = block.map_or(String::new(), |b| format!("@{b}"));
-    format!("leaf:{book}{block}?{}", web::coded(&words.chars().take(1500).collect::<String>()))
+    format!("frond:{book}{block}?{}", web::coded(&words.chars().take(1500).collect::<String>()))
 }
 
-/// The errand that an address of leaf's own stands for.
+/// The errand that an address of frond's own stands for.
 pub fn at(url: &str) -> Option<Errand> {
-    let (book, words) = url.strip_prefix("leaf:")?.split_once('?')?;
+    let (book, words) = url.strip_prefix("frond:")?.split_once('?')?;
     let (book, block) = match book.split_once('@') {
         Some((book, block)) => (book, Some(block.parse().ok()?)),
         None => (book, None),
@@ -294,7 +294,7 @@ pub fn follow(word: &str, volumes: &[Volume], here: &str) -> Result<Fetched, Str
     let said = named(word).to_lowercase();
     // What is sent out is plain letters and figures and nothing else.
     let fit = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric());
-    // Asked for by its root, and then as it was printed, in case leaf is
+    // Asked for by its root, and then as it was printed, in case frond is
     // wrong about the root.
     let ask = |of: fn(&str, &str) -> Option<String>| {
         let first = fit(&r).then(|| of(&r, &r)).flatten();
@@ -319,7 +319,7 @@ pub fn follow(word: &str, volumes: &[Volume], here: &str) -> Result<Fetched, Str
         return Err(format!("“{word}” leads nowhere just now."));
     }
     let page = format!("<html><head><title>{0}</title></head><body><br><h1 align=center>Where “{0}” leads</h1>\n{body}</body></html>", esc(named(word)));
-    Ok(Fetched { url: format!("leaf:word/{}", web::coded(&r)), bytes: page.into_bytes() })
+    Ok(Fetched { url: format!("frond:word/{}", web::coded(&r)), bytes: page.into_bytes() })
 }
 
 /// All the lines kept, on a page of their own.
@@ -334,7 +334,7 @@ pub fn commonplace(lines: &[Kept]) -> Fetched {
         })
         .collect();
     let page = format!("<html><head><title>Lines you kept</title></head><body><br><h1 align=center>Lines you kept</h1>\n{body}</body></html>");
-    Fetched { url: "leaf:lines".into(), bytes: page.into_bytes() }
+    Fetched { url: "frond:lines".into(), bytes: page.into_bytes() }
 }
 
 #[cfg(test)]
@@ -365,9 +365,9 @@ mod tests {
             assert_eq!(at(&place(4171, block, words)), Some(Errand { book: 4171, block, words: words.to_string() }));
         }
         assert_eq!(at("https://example.org/"), None);
-        assert_eq!(at("leaf:lines"), None);
-        assert_eq!(at("leaf:12?%zz"), None);
-        assert_eq!(at("leaf:12?%e"), None);
+        assert_eq!(at("frond:lines"), None);
+        assert_eq!(at("frond:12?%zz"), None);
+        assert_eq!(at("frond:12?%e"), None);
     }
 
     #[test]

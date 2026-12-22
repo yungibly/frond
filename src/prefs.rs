@@ -22,7 +22,7 @@ pub fn visit() -> u64 {
     now
 }
 
-/// True the first time leaf is opened on a day, and not again until the
+/// True the first time frond is opened on a day, and not again until the
 /// next.
 pub fn new_day(stamp: &str) -> bool {
     let path = paths::day();

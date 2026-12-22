@@ -23,7 +23,7 @@ pub enum Suit {
     Day,
 }
 
-/// The suits that leaf sets a page for itself. A new one is named above
+/// The suits that frond sets a page for itself. A new one is named above
 /// and here, and `deal` says what brings it.
 const COMPOSED: [Suit; 3] = [Suit::Picture, Suit::Poem, Suit::Day];
 
@@ -60,9 +60,9 @@ pub fn surprise(last: Option<Suit>, size: (u16, u16), shape: Option<f32>) -> Res
     first_to_come(first, last, PATIENCE, move |suit| suit.deal(&room))
 }
 
-/// For looking at one suit over and over: LEAF_SUIT=poem leaf.
+/// For looking at one suit over and over: FROND_SUIT=poem frond.
 fn insisted() -> Option<Suit> {
-    let name = std::env::var("LEAF_SUIT").ok()?.to_ascii_lowercase();
+    let name = std::env::var("FROND_SUIT").ok()?.to_ascii_lowercase();
     COMPOSED.into_iter().chain([Suit::HandMade]).find(|s| format!("{s:?}").to_ascii_lowercase() == name)
 }
 
@@ -175,7 +175,7 @@ fn unmark(s: &str) -> (String, String) {
 
 /// A page to be shown in the middle of the window, for something `by`
 /// somebody. `paint` says what colours it is in, if it is not to be on
-/// leaf's own paper.
+/// frond's own paper.
 fn sheet(title: &str, by: &str, paint: &str, body: &str) -> String {
     format!(
         "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>{}</title><meta name=\"by\" content=\"{}\"></head>\n\
@@ -405,15 +405,15 @@ fn poem(room: &Room) -> Result<Fetched, String> {
     Err("no poem would fit".into())
 }
 
-/// Where a poem can be had whole. Only the pages leaf makes for itself can
+/// Where a poem can be had whole. Only the pages frond makes for itself can
 /// ask for this.
 pub fn whole(poem: &Value) -> Option<String> {
-    Poem::read(poem).map(|p| format!("leaf:poem?{}", web::coded(&p.url)))
+    Poem::read(poem).map(|p| format!("frond:poem?{}", web::coded(&p.url)))
 }
 
 /// The poem that such an address stands for, however long it is.
 pub fn read_whole(to: &str) -> Option<Result<Fetched, String>> {
-    let url = web::decoded(to.strip_prefix("leaf:poem?")?)?;
+    let url = web::decoded(to.strip_prefix("frond:poem?")?)?;
     let read = || {
         let url = Some(&url).filter(|u| u.starts_with("https://poetrydb.org/")).ok_or("no such poem")?;
         let found = net::fetch(url, 2 << 20, 2 * SOON)?;
@@ -650,12 +650,12 @@ fn lost(after: &[char]) -> bool {
     !word.is_empty() && (short || !closed)
 }
 
-// A day out of somebody's life, from the leaves that leaf carries. It is
+// A day out of somebody's life, from the leaves that frond carries. It is
 // the one thing here that nothing has to be sent for.
 
 /// The leaf that a page of a day shows.
 pub fn day_on(url: &str) -> Option<&'static days::Leaf> {
-    days::all().get(url.strip_prefix("leaf:day/")?.parse::<usize>().ok()?)
+    days::all().get(url.strip_prefix("frond:day/")?.parse::<usize>().ok()?)
 }
 
 /// Any day of the year but this one, which has the door to itself.
@@ -679,7 +679,7 @@ fn day_page(n: usize, room: &Room) -> Fetched {
          <p align=\"right\"><i>{}</i></p>\n</td></tr></table>\n<br>\n<p align=\"center\"><a href=\"{}\">Read on</a></p>",
         across * 8, esc(&leaf.dated()), esc(leaf.words), esc(leaf.who), esc(&thread::place(leaf.book, None, leaf.words))
     );
-    Fetched { url: format!("leaf:day/{n}"), bytes: sheet(&leaf.dated(), leaf.who, "", &page).into_bytes() }
+    Fetched { url: format!("frond:day/{n}"), bytes: sheet(&leaf.dated(), leaf.who, "", &page).into_bytes() }
 }
 
 #[cfg(test)]
@@ -816,9 +816,9 @@ mod tests {
         assert!(!suits("The Task (excerpts)", &[line; 14]));
         let found = Poem::read(&poem("Be wise; do not press", &[line; 14])).unwrap();
         let to = whole(&poem("Be wise; do not press", &[line; 14])).unwrap();
-        assert_eq!(web::decoded(to.strip_prefix("leaf:poem?").unwrap()), Some(found.url.clone()));
+        assert_eq!(web::decoded(to.strip_prefix("frond:poem?").unwrap()), Some(found.url.clone()));
         assert!(read_whole("https://poetrydb.org/random").is_none());
-        assert!(read_whole("leaf:poem?https%3A%2F%2Fexample.org%2F").unwrap().is_err());
+        assert!(read_whole("frond:poem?https%3A%2F%2Fexample.org%2F").unwrap().is_err());
         assert_eq!(found.url, "https://poetrydb.org/title,author,linecount/Be%20wise;A.%20Poet:abs;14");
     }
 
@@ -863,7 +863,7 @@ mod tests {
         assert!(!but("title", json!("Tunic Fragments")));
         assert!(!but("share_license_status", json!("Copyrighted")));
         assert!(!but("did_you_know", Value::Null));
-        // Nothing the museum says can send leaf into the reader's own house.
+        // Nothing the museum says can send frond into the reader's own house.
         assert!(!but("url", json!("https://192.168.1.1/")));
         assert!(!but("images", json!({"web": {"url": "https://localhost/a.jpg", "width": "900", "height": "700"}})));
     }

@@ -16,7 +16,7 @@ fn agent(secs: u64) -> ureq::Agent {
         .into()
 }
 
-/// One plain GET. Nothing in leaf talks to the network unless you asked for something.
+/// One plain GET. Nothing in frond talks to the network unless you asked for something.
 pub fn get(url: &str, limit: u64) -> Result<Vec<u8>, String> {
     get_within(url, limit, 90)
 }

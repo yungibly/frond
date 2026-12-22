@@ -40,7 +40,7 @@ pub fn load() -> Vec<Kept> {
     paths::read_kept(&paths::lines())
 }
 
-/// Changes the lines kept, starting from the file as it is now: leaf may
+/// Changes the lines kept, starting from the file as it is now: frond may
 /// be open in another window, keeping lines of its own.
 pub fn change(how: impl FnOnce(&mut Vec<Kept>)) -> Vec<Kept> {
     let mut lines = load();

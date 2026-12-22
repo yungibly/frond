@@ -1108,7 +1108,7 @@ mod tests {
             html += &format!("<p>Paragraph {i} tells of a lighthouse. “The lamp of number{i} burned,” said the keeper, and slept.</p>");
         }
         html += "<p>The last whale<sup>1</sup> of all.</p>";
-        let path = std::env::temp_dir().join(format!("leaf-{}-{name}.html", std::process::id()));
+        let path = std::env::temp_dir().join(format!("frond-{}-{name}.html", std::process::id()));
         std::fs::write(&path, html).unwrap();
         let file = path.to_string_lossy().into_owned();
         let vol: Volume = serde_json::from_value(serde_json::json!({"id": 1, "title": "", "author": "", "file": file})).unwrap();
@@ -1151,7 +1151,7 @@ mod tests {
     #[test]
     fn a_place_kept_by_its_line_is_kept_as_it_was() {
         let prefs = Prefs { single: true, ..Prefs::default() };
-        let path = std::env::temp_dir().join(format!("leaf-{}-old2.html", std::process::id()));
+        let path = std::env::temp_dir().join(format!("frond-{}-old2.html", std::process::id()));
         std::fs::write(&path, format!("<p>{}</p>", "The keeper lit the lamp and read. ".repeat(200))).unwrap();
         let file = path.to_string_lossy();
         let mut vol: Volume = serde_json::from_value(serde_json::json!({"id": 1, "title": "", "author": "", "file": file})).unwrap();
@@ -1184,7 +1184,7 @@ mod tests {
         let words = "The keeper lit the lamp and sat down to read by it. ".repeat(12);
         for ahead in 0..12 {
             let html = format!("{}<p>{words}</p><p>After.</p>", "<p>A line before.</p>".repeat(ahead));
-            let path = std::env::temp_dir().join(format!("leaf-{}-long{ahead}.html", std::process::id()));
+            let path = std::env::temp_dir().join(format!("frond-{}-long{ahead}.html", std::process::id()));
             std::fs::write(&path, html).unwrap();
             let file = path.to_string_lossy();
             let vol: Volume = serde_json::from_value(serde_json::json!({"id": 1, "title": "", "author": "", "file": file})).unwrap();

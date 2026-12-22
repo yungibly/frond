@@ -126,7 +126,7 @@ struct App {
     trail: Vec<Behind>,
     shelf: Shelf,
     /// Books that were only looked into. One goes on the shelf when a page
-    /// of it is turned, and the rest are let go when leaf closes.
+    /// of it is turned, and the rest are let go when frond closes.
     guests: Vec<Volume>,
     home: Home,
     cat: CatRoom,
@@ -290,7 +290,7 @@ impl App {
         match self.web.as_mut().filter(|_| self.room == Room::Web) {
             Some(w) => {
                 w.opening = Some(match &to {
-                    Some(u) if u.starts_with("leaf:") => "Finding all of it…".into(),
+                    Some(u) if u.starts_with("frond:") => "Finding all of it…".into(),
                     Some(u) => format!("Opening {}…", web::apart(u).0),
                     None => "Looking for something…".into(),
                 })
@@ -524,7 +524,7 @@ impl App {
             self.home.kept = lines::change(|all| all.insert(0, line));
             return w.say("Kept. The cat will remember it.");
         }
-        if w.doc.url.starts_with("leaf:lines") || w.doc.url.starts_with("leaf:word/") {
+        if w.doc.url.starts_with("frond:lines") || w.doc.url.starts_with("frond:word/") {
             return w.say("This page is made fresh each time. Follow a link, and keep where it leads.");
         }
         let id = shelf::number(&w.doc.url);
@@ -845,7 +845,7 @@ impl App {
                 }
             }
             Err(_) if wanted => match days::known(id, &errand.words) {
-                // Who it was is no secret to leaf, book or no book.
+                // Who it was is no secret to frond, book or no book.
                 Some(leaf) => {
                     self.home.find(id);
                     self.tell(&format!("{}. The book is out of reach just now.", leaf.who));
@@ -1276,7 +1276,7 @@ impl App {
 
 fn run(term: &mut DefaultTerminal, gfx: Gfx, first: Option<String>) -> io::Result<()> {
     let mut app = App::new(gfx);
-    // Given an address to begin with, leaf goes straight there.
+    // Given an address to begin with, frond goes straight there.
     if first.is_some() {
         app.send_for(first, 0);
     }
@@ -1390,7 +1390,7 @@ fn run(term: &mut DefaultTerminal, gfx: Gfx, first: Option<String>) -> io::Resul
 /// For looking at how a book falls into pages without opening the door.
 fn dump(args: &[String]) -> io::Result<()> {
     let Some(path) = args.first() else {
-        eprintln!("usage: leaf --dump FILE [measure] [lines] [first-page] [last-page] [--loose]");
+        eprintln!("usage: frond --dump FILE [measure] [lines] [first-page] [last-page] [--loose]");
         return Ok(());
     };
     let num = |i: usize, d: usize| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
@@ -1504,21 +1504,21 @@ fn main() -> io::Result<()> {
             return Ok(());
         }
         Some("--help") | Some("-h") => {
-            println!("leaf          opens the door");
-            println!("leaf today    prints a few lines written on this day, for the top of a new terminal");
-            println!("leaf ADDRESS  opens a page from the web");
+            println!("frond          opens the door");
+            println!("frond today    prints a few lines written on this day, for the top of a new terminal");
+            println!("frond ADDRESS  opens a page from the web");
             println!("\nEverything else is inside. The keys are named along the bottom, and ? names the rest.");
             return Ok(());
         }
         Some("--version") | Some("-V") => {
-            println!("leaf {}", env!("CARGO_PKG_VERSION"));
+            println!("frond {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         _ => {}
     }
     let gfx = Gfx::start();
     let mut term = ratatui::init();
-    // If leaf falls over, the terminal gets its mouse back. Something that
+    // If frond falls over, the terminal gets its mouse back. Something that
     // goes wrong off to one side is no reason to shut the door.
     let fallen = std::panic::take_hook();
     let main = std::thread::current().id();
@@ -1629,8 +1629,8 @@ mod tests {
     #[test]
     fn asking_twice_sends_for_one_thing() {
         let (mut app, dir) = house("twice", &[1]);
-        let page = |url: &str| page::Doc::read(url, b"<html><body><a href=\"leaf:1?in%20chapter%203\">On</a></body></html>").unwrap();
-        app.show(page("leaf:day/1"), None);
+        let page = |url: &str| page::Doc::read(url, b"<html><body><a href=\"frond:1?in%20chapter%203\">On</a></body></html>").unwrap();
+        app.show(page("frond:day/1"), None);
         app.web.as_mut().unwrap().opening = Some("Looking for something…".into());
         (app.seeks, app.waiting) = (5, Some((5, None, 0)));
         app.answer(Ask::Another);
@@ -1638,7 +1638,7 @@ mod tests {
         assert_eq!((app.seeks, app.waiting.is_some()), (5, true));
         app.answer(Ask::Stop);
         assert!(app.waiting.is_none());
-        app.answer(Ask::Open("leaf:1?in%20chapter%203".into()));
+        app.answer(Ask::Open("frond:1?in%20chapter%203".into()));
         assert!(app.room == Room::Reader);
         let _ = std::fs::remove_dir_all(dir);
     }

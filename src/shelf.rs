@@ -62,7 +62,7 @@ impl Shelf {
         shelf
     }
 
-    /// Writes the shelf down. leaf may be open in another window, and
+    /// Writes the shelf down. frond may be open in another window, and
     /// what was done there is kept too.
     pub fn save(&mut self) {
         let volumes = self.beside(Shelf::load().volumes);

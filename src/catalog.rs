@@ -12,7 +12,7 @@ const KEEPS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// When a newer catalog could not be had, how long before asking again.
 const LATER: Duration = Duration::from_secs(20 * 60 * 60);
 
-/// The languages other than English that read properly in leaf, by the
+/// The languages other than English that read properly in frond, by the
 /// letters the library files them under. A book in none of these is left
 /// out. That is so of a few in Hebrew, Arabic and Persian, which run from
 /// right to left, as some terminals print them and others do not, and of a
@@ -95,7 +95,7 @@ pub struct Card {
 
 pub struct Catalog {
     pub cards: Vec<Card>,
-    /// From before leaf kept books that were not in English.
+    /// From before frond kept books that were not in English.
     old_form: bool,
 }
 
@@ -187,7 +187,7 @@ fn clean(s: &str) -> String {
 }
 
 /// Languages as the library files them, "fr; la", by name: "French, Latin".
-/// The ones leaf has no name for are passed over, and so is English.
+/// The ones frond has no name for are passed over, and so is English.
 fn tongues(codes: &str) -> String {
     let mut out = String::new();
     for code in codes.split(';').map(str::trim).filter(|c| *c != "en") {
@@ -210,7 +210,7 @@ fn names(tongue: &str, word: &str) -> bool {
     tongue.split([' ', ',']).any(|w| w.eq_ignore_ascii_case(word))
 }
 
-/// The library's own list, cut down to what leaf looks things up by: a
+/// The library's own list, cut down to what frond looks things up by: a
 /// line to a book. Also says how many there are.
 fn slim(csv_bytes: &[u8]) -> (String, usize) {
     let mut rdr = csv::ReaderBuilder::new().has_headers(true).flexible(true).from_reader(csv_bytes);
