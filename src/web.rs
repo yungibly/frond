@@ -34,9 +34,10 @@ pub fn open(url: &str) -> Result<Fetched, String> {
     net::fetch(apart(url).0, 3 << 20, 15)
 }
 
-/// Fetches a picture and makes it ready.
+/// Fetches a picture and makes it ready. One that nobody has asked for in
+/// a while may be a long time coming, and is waited for.
 pub fn picture(url: &str) -> Option<(u32, u32, RgbaImage)> {
-    art(&net::fetch(url, 2 << 20, 12).ok()?.bytes)
+    art(&net::fetch(url, 2 << 20, 30).ok()?.bytes)
 }
 
 /// Reads a picture: its true size, and a copy to draw from, no larger
@@ -130,6 +131,27 @@ fn near(url: &str) -> bool {
 /// reader's own network, though the reader may follow a link there.
 pub fn allowed(from: &str, to: &str) -> bool {
     !near(to) || near(from)
+}
+
+/// Writes anything at all so that it can stand in an address.
+pub fn coded(s: &str) -> String {
+    let one = |b: u8| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") };
+    s.bytes().map(one).collect()
+}
+
+/// The same, read back, if it was written right.
+pub fn decoded(s: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    let mut rest = s.bytes();
+    while let Some(b) = rest.next() {
+        if b == b'%' {
+            let hex = [rest.next()?, rest.next()?];
+            bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            bytes.push(b);
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// An address taken apart: the page, and the place on the page.

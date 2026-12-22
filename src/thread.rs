@@ -1,6 +1,7 @@
 use crate::book::{self, Book};
 use crate::days;
 use crate::dice::Dice;
+use crate::finds;
 use crate::lines::Kept;
 use crate::net::{self, Fetched};
 use crate::page::esc;
@@ -77,22 +78,10 @@ pub struct Errand {
     pub words: String,
 }
 
-/// Writes anything at all so that it can stand in an address.
-fn coded(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => out.push(b as char),
-            _ => out.push_str(&format!("%{b:02x}")),
-        }
-    }
-    out
-}
-
 /// The address of some words in a book, which leaf alone can follow.
 pub fn place(book: u32, block: Option<u32>, words: &str) -> String {
     let block = block.map_or(String::new(), |b| format!("@{b}"));
-    format!("leaf:{book}{block}?{}", coded(&words.chars().take(1500).collect::<String>()))
+    format!("leaf:{book}{block}?{}", web::coded(&words.chars().take(1500).collect::<String>()))
 }
 
 /// The errand that an address of leaf's own stands for.
@@ -102,17 +91,7 @@ pub fn at(url: &str) -> Option<Errand> {
         Some((book, block)) => (book, Some(block.parse().ok()?)),
         None => (book, None),
     };
-    let mut bytes = Vec::new();
-    let mut rest = words.bytes();
-    while let Some(b) = rest.next() {
-        if b == b'%' {
-            let hex = [rest.next()?, rest.next()?];
-            bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
-        } else {
-            bytes.push(b);
-        }
-    }
-    Some(Errand { book: book.parse().ok()?, block, words: String::from_utf8_lossy(&bytes).into_owned() })
+    Some(Errand { book: book.parse().ok()?, block, words: web::decoded(words)? })
 }
 
 /// Words made fit to stand in a page, with the one being followed made
@@ -200,9 +179,7 @@ fn others(root_of: &str) -> String {
     let mut out = String::new();
     for _ in 0..3.min(found.len()) {
         let l = found.swap_remove(dice.roll(0, found.len() as i32 - 1) as usize);
-        let date = days::Date { year: l.year as i32, month: l.month, day: l.day };
-        let when = if l.sort == days::Sort::Novel { date.name() } else { format!("{} {}", date.name(), l.year) };
-        out.push_str(&quote(l.words, root_of, &place(l.book, None, l.words), l.who, &when));
+        out.push_str(&quote(l.words, root_of, &place(l.book, None, l.words), l.who, &l.dated()));
     }
     out
 }
@@ -267,12 +244,10 @@ fn poems(asked: &str, root_of: &str) -> Option<String> {
         let from = (0..=i).rev().take(3).take_while(|&k| !lines[k].trim().is_empty()).last().unwrap_or(i);
         let some: Vec<String> =
             lines[from..].iter().take(4).take_while(|l| !l.trim().is_empty()).map(|l| marked(&verse(l), root_of)).collect();
-        out.push_str(&format!(
-            "<blockquote><i>{}</i><br>{}, “{}”</blockquote>\n",
-            some.join("<br>"),
-            esc(&text(&p["author"])),
-            esc(&text(&p["title"]))
-        ));
+        // The title leads to all of it, where all of it came through.
+        let title = esc(&text(&p["title"]));
+        let title = finds::whole(p).map_or(title.clone(), |to| format!("<a href=\"{}\">{title}</a>", esc(&to)));
+        out.push_str(&format!("<blockquote><i>{}</i><br>{}, “{title}”</blockquote>\n", some.join("<br>"), esc(&text(&p["author"]))));
         if out.matches("<blockquote>").count() == 3 {
             break;
         }
@@ -344,7 +319,7 @@ pub fn follow(word: &str, volumes: &[Volume], here: &str) -> Result<Fetched, Str
         return Err(format!("“{word}” leads nowhere just now."));
     }
     let page = format!("<html><head><title>{0}</title></head><body><br><h1 align=center>Where “{0}” leads</h1>\n{body}</body></html>", esc(named(word)));
-    Ok(Fetched { url: format!("leaf:word/{}", coded(&r)), bytes: page.into_bytes() })
+    Ok(Fetched { url: format!("leaf:word/{}", web::coded(&r)), bytes: page.into_bytes() })
 }
 
 /// All the lines kept, on a page of their own.

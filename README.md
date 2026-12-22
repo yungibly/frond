@@ -6,7 +6,7 @@ It opens on words. Each day there is a new leaf: a few lines that somebody wrote
 
 Search the Project Gutenberg catalog, pull a book, and read it a page at a time. Books stay on disk once pulled, and leaf remembers your place. Illustrations show in terminals that support the kitty graphics protocol, and so do the pictures on pages from the web, which are otherwise drawn in blocks.
 
-Or press `r` and be handed something you didn't ask for: a page from the old hand-made web, by way of [Wiby](https://wiby.me), shown the way it was made, with its own colours, tables, pictures and links. Wander on from there, press `r` for another, or `k` to keep one on the shelf.
+Or press `r` and be handed something you didn't ask for. It may be a page from the old hand-made web, by way of [Wiby](https://wiby.me), shown the way it was made, with its own colours, tables, pictures and links. It may be a picture from the open collection of the [Cleveland Museum of Art](https://www.clevelandart.org), hung by itself on a dark wall with a small label. It may be a poem, by way of [PoetryDB](https://poetrydb.org), with a page to itself. Or it may be a day out of somebody's life, which comes even when there is no network. Wander on from there, press `r` for another, or `k` to keep one on the shelf.
 
 In a book, every word is a door. Press `f`, move to one with the arrows or point at it with the mouse, and press `enter` to follow it: to the other books on your shelf that use it, to people who wrote it on other days, to old pictures and poems, and out to the hand-made web. `q` walks you back the way you came. Or press `k` to keep the sentence the word is in. The cat remembers what you keep. Stroke it with `p`, and it brings a line back.
 
